@@ -1,0 +1,3266 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#160a3b">
+<title>The Beebe Boys' Game — For Ollie Beebe</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%8E%83%3C/text%3E%3C/svg%3E">
+<style>
+  html, body {
+    margin: 0; width: 100%; height: 100%; overflow: hidden;
+    background: #160a3b; overscroll-behavior: none;
+  }
+  body {
+    position: fixed; inset: 0; touch-action: none;
+    -webkit-user-select: none; user-select: none;
+    -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent;
+  }
+  canvas {
+    display: block; width: 100vw; height: 100vh; height: 100dvh;
+    touch-action: none; outline: none; cursor: pointer;
+  }
+  noscript {
+    position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    color: #ffe27a; font: 700 22px/1.4 sans-serif; text-align: center; padding: 24px;
+  }
+</style>
+</head>
+<body>
+<canvas id="game" role="img" aria-label="The Beebe Boys' Game. For Ollie Beebe. A skeleton snake drives a monster truck through a friendly Halloween graveyard. Tap to start.">
+  Your browser needs JavaScript to play The Beebe Boys' Game.
+</canvas>
+<noscript>Please turn on JavaScript to play The Beebe Boys' Game.</noscript>
+<script>
+'use strict';
+(() => {
+  /* =====================================================================
+     THE BEEBE BOYS' GAME — For Ollie Beebe
+     One self-contained file. No libraries, no images, no audio files.
+     Everything is drawn on one canvas and all sounds are made with Web Audio.
+     ===================================================================== */
+
+  // ---------- Small math helpers ----------
+  const TAU = Math.PI * 2;
+  const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const rand = (a = 1, b) => (b === undefined ? Math.random() * a : a + Math.random() * (b - a));
+  const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
+  const easeOutCubic = (t) => 1 - Math.pow(1 - clamp(t, 0, 1), 3);
+  const easeOutBack = (t) => { const c1 = 1.70158, c3 = c1 + 1; const u = clamp(t, 0, 1) - 1; return 1 + c3 * u * u * u + c1 * u * u; };
+  const mtof = (m) => 440 * Math.pow(2, (m - 69) / 12);
+  function mulberry32(a) {
+    return function () {
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  // ---------- Canvas and layout ----------
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const FONT = '"Arial Rounded MT Bold", "Arial Rounded MT", "Trebuchet MS", "DejaVu Sans", Verdana, sans-serif';
+  const TRUCK = { wheelX: 78, wheelY: 38, wheelR: 52, halfW: 133, top: 126, bottom: 92 };
+  const BEAT_PERIOD = 0.5;        // idle bounce and soft drum tap tempo
+  const COMBO_WINDOW = 3.2;       // seconds to grab the next pumpkin and keep the combo
+  const RIFF_MIN_COMBO = 3;       // pumpkins in a row needed to start the metal riff
+  const MIN_PUMPKINS = 3;         // always this many pumpkins on the lawn
+
+  let W = 1, H = 1, DPR = 1, S = 1, horizon = 1, playTop = 1;
+  let bgCanvas = null;
+  let twinkles = [];
+  let titleLayout = null;
+  let resizeQueued = false;
+
+  // ---------- Game state ----------
+  let gameState = 'title';        // 'title' or 'playing'
+  let elapsed = 0;                // seconds since page load
+  let titleTime = 0;
+  let popCount = 0;
+  let combo = 0;
+  let comboTimer = 0;
+  let hudBump = 0;                // 1 → 0 after a new pumpkin is counted
+  let hudAppear = 1;              // 0 → 1 when the counter first pops in
+  let metalPulse = 0;             // 1 → 0 when the metal badge gets a new kick
+  let metalAlpha = 0;             // fades the badge in and out
+  let shake = 0;                  // screen shake size in pixels
+  let soundBump = 0;
+  let soundOn = true;
+
+  // ---------- Levels, worlds, truck upgrades and the Turbo Star ----------
+  const LEVEL_TIERS = 6;          // stock truck + 5 upgrades
+  const TURBO_DURATION = 8;       // seconds of Turbo after grabbing a star
+  const TURBO_CRUSH_MULT = 1.35;  // tires reach further while Turbo is on
+  const TIER_UNLOCKS = {
+    truck: ['STOCK TRUCK', 'FLAME TRUCK!', 'BULL BAR BEAST!', 'ROCKET TRUCK!', 'GOLDEN TRUCK!', 'LEGEND TRUCK!'],
+    snake: ['STOCK SNAKE', 'FLAME SNAKE!', 'HORNED SNAKE!', 'WINGED SNAKE!', 'GOLDEN SNAKE!', 'LEGEND SNAKE!'],
+  };
+  let mode = 'truck';             // 'truck' or 'snake' — picked on the title screen
+  let modePulse = 0;              // 1 → 0 after a choice button is tapped
+  let level = 1;
+  let levelProgress = 0;          // pumpkins popped in this level
+  let levelPulse = 0;             // 1 → 0 after a level-up, so the HUD badge pops
+  let banner = null;              // { kind: 'level' | 'turbo', title, sub, t, dur }
+  let powerup = null;             // the Turbo Star waiting on the lawn
+  let turboTimer = 0;             // seconds of Turbo left
+  let turboSpawnIn = 3;           // pops until the next Turbo Star appears
+  let turboTrailTimer = 0;
+  let starsCollected = 0;
+  let snakeTrail = [];            // recent head positions, newest first (snake mode)
+
+  // Level N needs this many pumpkins. It starts at 6 and tops out at 12.
+  function levelGoal(lv) { return Math.min(5 + lv, 12); }
+  // Level 1 is the stock player. Each level up to 6 adds a new upgrade.
+  function levelTier(lv) { return Math.min(Math.max(0, lv - 1), LEVEL_TIERS - 1); }
+  // Worlds cycle through the five themes as the levels go up.
+  function worldForLevel(lv) { return (lv - 1) % THEMES.length; }
+
+  // Player motion. Both the truck and the snake use this same state.
+  const player = {
+    x: 0, y: 0, vx: 0, vy: 0, facing: 1, spin: 0, tilt: 0,
+    idleTime: 0, idleBlend: 1, susp: 0, suspV: 0, smokeTimer: 0,
+  };
+  const pointer = {
+    x: 0, y: 0, pointerId: null, down: false, active: false,
+    type: 'mouse', lastMove: -10, ringAlpha: 0,
+  };
+
+  let pumpkins = [];   // glowing jack-o'-lanterns to squash
+  let particles = [];  // cheerful pop bits
+  let rings = [];      // pop shockwaves
+  let puffs = [];      // exhaust smoke and tire dust
+  let fireflies = [];  // drifting lights
+
+  try { if (localStorage.getItem('beebe-boys-sound') === 'off') soundOn = false; } catch (e) { /* storage can be blocked */ }
+  try { if (localStorage.getItem('beebe-boys-mode') === 'snake') mode = 'snake'; } catch (e) { /* storage can be blocked */ }
+
+  // =====================================================================
+  //  SOUND — every noise is synthesized with the Web Audio API
+  // =====================================================================
+  const Sound = (() => {
+    const MASTER_LEVEL = 0.95;      // overall loudness, before the final limiter
+    let ac = null, master = null, noiseBuf = null, activeRiff = null;
+    let pending = [];               // sounds asked for while the speaker is still waking up
+
+    // Smooth clipping curve gives the sawtooth chords a fuzzy "amp" sound.
+    const distCurve = (() => {
+      const n = 2048, curve = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        const x = (i / (n - 1)) * 2 - 1;
+        curve[i] = Math.tanh(5.2 * x) * 0.92;
+      }
+      return curve;
+    })();
+
+    // Safety limiter for the very end of the chain: clean below 0.75, then a
+    // smooth ceiling just under 1.0, so a pile of loud sounds never crackles.
+    const limitCurve = (() => {
+      const n = 4096, curve = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        const x = (i / (n - 1)) * 2 - 1, a = Math.abs(x);
+        const y = a <= 0.75 ? a : 0.75 + 0.19 * Math.tanh((a - 0.75) * 6);
+        curve[i] = x < 0 ? -y : y;
+      }
+      return curve;
+    })();
+
+    function ensure() {
+      if (ac) return ac;
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      try {
+        ac = new AC();
+        // On iPhone and iPad, "playback" audio stays on when the side switch is on silent.
+        try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) {}
+        master = ac.createGain();
+        master.gain.value = soundOn ? MASTER_LEVEL : 0;
+        // Gentle limiter: keeps the loud drums and guitar from crackling,
+        // but leaves the sounds full and clear.
+        const comp = ac.createDynamicsCompressor();
+        comp.threshold.value = -5; comp.knee.value = 12; comp.ratio.value = 5;
+        comp.attack.value = 0.004; comp.release.value = 0.2;
+        const limiter = ac.createWaveShaper();
+        limiter.curve = limitCurve; limiter.oversample = 'none';
+        master.connect(comp); comp.connect(limiter); limiter.connect(ac.destination);
+        ac.onstatechange = () => { if (ac && ac.state === 'running') flushPending(); };
+
+        // One second of white noise, reused for snares, cymbals and taps.
+        noiseBuf = ac.createBuffer(1, ac.sampleRate, ac.sampleRate);
+        const data = noiseBuf.getChannelData(0);
+        for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+      } catch (e) { ac = null; }
+      return ac;
+    }
+
+    function nowMs() { return (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now(); }
+
+    // Call this inside every tap and key press. It opens the speaker on phones.
+    function unlock() {
+      const c = ensure();
+      if (!c) return false;
+      if (soundOn) {
+        // A tiny silent blip opens the speaker on iPhone and Android.
+        try {
+          const b = c.createBuffer(1, 1, 22050);
+          const s = c.createBufferSource();
+          s.buffer = b; s.connect(c.destination); s.start(0);
+        } catch (e) {}
+      }
+      if (c.state !== 'running' && c.state !== 'closed') {
+        try { const p = c.resume(); if (p && p.catch) p.catch(() => {}); } catch (e) {}
+      }
+      return true;
+    }
+
+    // Resume an already-open context without creating one (safe to call anytime).
+    function wake() {
+      if (!ac || ac.state === 'running' || ac.state === 'closed') return;
+      try { const p = ac.resume(); if (p && p.catch) p.catch(() => {}); } catch (e) {}
+    }
+
+    function flushPending() {
+      if (!ac || !soundOn || ac.state !== 'running') return;
+      const list = pending; pending = [];
+      const now = nowMs();
+      for (const item of list) {
+        // Drop sounds that waited too long (for example, while sound was blocked).
+        if (now - item.at < 1.5) { try { item.fn(); } catch (e) {} }
+      }
+    }
+
+    // Play a sound now if the speaker is running. If it is still waking up
+    // (about a tenth of a second on iPhone), play it as soon as it wakes.
+    function schedule(fn) {
+      if (!ac || !soundOn || ac.state === 'closed') return;
+      if (ac.state === 'running') { fn(); return; }
+      unlock();
+      pending.push({ at: nowMs(), fn });
+      if (pending.length > 4) pending.shift();
+    }
+
+    function setEnabled(on) {
+      const c = ensure();
+      if (!c) return;
+      const t = c.currentTime;
+      master.gain.cancelScheduledValues(t);
+      master.gain.setTargetAtTime(on ? MASTER_LEVEL : 0, t, 0.025);
+      if (on) unlock(); else pending = [];
+    }
+
+    function ready() { return ac && soundOn && ac.state === 'running'; }
+
+    // ---- Building blocks ----
+    function noiseBurst(t, vol, dur, filterType, freq, q, out) {
+      if (!ac) return;
+      const src = ac.createBufferSource(); src.buffer = noiseBuf; src.loop = true;
+      const filt = ac.createBiquadFilter(); filt.type = filterType; filt.frequency.value = freq; if (q) filt.Q.value = q;
+      const g = ac.createGain();
+      g.gain.setValueAtTime(Math.max(0.0001, vol), t);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      src.connect(filt); filt.connect(g); g.connect(out || master);
+      src.start(t, Math.random() * 0.8); src.stop(t + dur + 0.03);
+    }
+
+    function kick(t, vol, f0, f1, dur, out) {
+      if (!ac) return;
+      const o = ac.createOscillator(), g = ac.createGain();
+      o.type = 'sine';
+      o.frequency.setValueAtTime(f0, t);
+      o.frequency.exponentialRampToValueAtTime(f1, t + dur * 0.55);
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(vol, t + 0.006);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      o.connect(g); g.connect(out || master);
+      o.start(t); o.stop(t + dur + 0.03);
+    }
+
+    function snare(t, vol, out) {
+      if (!ac) return;
+      noiseBurst(t, vol, 0.15, 'bandpass', 1900, 0.7, out);
+      const o = ac.createOscillator(), g = ac.createGain();
+      o.type = 'triangle';
+      o.frequency.setValueAtTime(210, t);
+      o.frequency.exponentialRampToValueAtTime(120, t + 0.1);
+      g.gain.setValueAtTime(vol * 0.7, t);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.12);
+      o.connect(g); g.connect(out || master); o.start(t); o.stop(t + 0.15);
+    }
+
+    function tom(t, freq, vol, dur, out) {
+      if (!ac) return;
+      const o = ac.createOscillator(), g = ac.createGain();
+      o.type = 'sine';
+      o.frequency.setValueAtTime(freq * 1.55, t);
+      o.frequency.exponentialRampToValueAtTime(freq, t + 0.05);
+      o.frequency.exponentialRampToValueAtTime(freq * 0.82, t + dur);
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(vol, t + 0.006);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      o.connect(g); g.connect(out || master); o.start(t); o.stop(t + dur + 0.03);
+    }
+
+    function hat(t, vol, out) { noiseBurst(t, vol, 0.045, 'highpass', 6500, 0.5, out); }
+    function crash(t, vol, dur, out) { noiseBurst(t, vol, dur, 'highpass', 3200, 0.4, out); }
+
+    function bell(t, freq, vol, dur) {
+      if (!ac) return;
+      const o = ac.createOscillator(), o2 = ac.createOscillator(), g = ac.createGain();
+      o.type = 'sine'; o.frequency.value = freq;
+      o2.type = 'triangle'; o2.frequency.value = freq * 2.01;
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(vol, t + 0.008);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      const g2 = ac.createGain(); g2.gain.value = 0.22;
+      o.connect(g); o2.connect(g2); g2.connect(g); g.connect(master);
+      o.start(t); o2.start(t); o.stop(t + dur + 0.03); o2.stop(t + dur + 0.03);
+    }
+
+    // ---- The guitar: five detuned saws through a distortion pedal ----
+    function powerChord(dest, t, root, dur, vol, accent) {
+      if (!ac) return;
+      const env = ac.createGain();
+      env.gain.setValueAtTime(0.0001, t);
+      env.gain.linearRampToValueAtTime(vol, t + 0.006);
+      if (accent) {
+        env.gain.exponentialRampToValueAtTime(vol * 0.7, t + Math.min(0.09, dur * 0.4));
+        env.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      } else {
+        env.gain.exponentialRampToValueAtTime(vol * 0.5, t + 0.028);
+        env.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+      }
+      env.connect(dest);
+      // root ×2 (detuned pair), fifth ×2 (detuned pair), octave
+      const voices = [[1, -5, 0.9], [1, 6, 0.8], [1.4983, -4, 0.62], [1.4983, 5, 0.54], [2, 0, 0.48]];
+      for (const [ratio, cents, amp] of voices) {
+        const o = ac.createOscillator(), g = ac.createGain();
+        o.type = 'sawtooth'; o.frequency.value = root * ratio; o.detune.value = cents; g.gain.value = amp;
+        o.connect(g); g.connect(env); o.start(t); o.stop(t + dur + 0.04);
+      }
+    }
+
+    function cancelRiff(fade = 0.045) {
+      if (!activeRiff || !ac) { activeRiff = null; return; }
+      const g = activeRiff.gain.gain, t = ac.currentTime;
+      try {
+        if (g.cancelAndHoldAtTime) g.cancelAndHoldAtTime(t);
+        else { g.cancelScheduledValues(t); g.setValueAtTime(g.value, t); }
+        g.linearRampToValueAtTime(0.0001, t + fade);
+      } catch (e) { /* already stopped */ }
+      const old = activeRiff.bus;
+      setTimeout(() => { try { old.disconnect(); } catch (e) {} }, (fade + 0.1) * 1000);
+      activeRiff = null;
+    }
+
+    // Starts a short distorted riff. Combo 3 gets a 1-second build; combo 4+ gets
+    // the full triumphant riff, moved up a little for each extra pumpkin.
+    function startRiff(c, delay) {
+      if (!ready()) return;
+      const t = ac.currentTime + (delay === undefined ? 0.012 : delay);
+      cancelRiff(0.04);
+
+      const bus = ac.createGain();
+      bus.gain.setValueAtTime(0.9, t);
+      bus.connect(master);
+      activeRiff = { bus, gain: bus };
+
+      // Distortion pedal chain for the guitars.
+      const input = ac.createGain(); input.gain.value = 0.5;
+      const shaper = ac.createWaveShaper(); shaper.curve = distCurve; shaper.oversample = '2x';
+      const lp = ac.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 2500; lp.Q.value = 0.8;
+      const hp = ac.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 85;
+      input.connect(shaper); shaper.connect(lp); lp.connect(hp); hp.connect(bus);
+
+      const E = 40, G = 43, A = 45, B = 47; // MIDI notes: E2, G2, A2, B2
+      let pattern, transpose = 0;
+      if (c === RIFF_MIN_COMBO) {
+        pattern = [E, E, G, null, E, E, A, B];
+      } else {
+        pattern = [E, E, G, null, E, E, A, null, E, E, G, null, A, G, B, B];
+        transpose = [0, 0, 3, 5, 7, 12][clamp(c - 4, 0, 5)];
+      }
+      const step = 0.128;
+      const total = pattern.length * step;
+
+      crash(t, 0.22, 0.6, bus);
+
+      pattern.forEach((note, i) => {
+        const ts = t + i * step;
+        // Heavy drum groove behind the guitars.
+        if (i % 4 === 0) kick(ts, 0.46, 125, 44, 0.24, bus);
+        if (i % 4 === 2) kick(ts, 0.26, 108, 46, 0.16, bus);
+        if (i % 8 === 4) snare(ts, 0.24, bus);
+        if (i % 2 === 1) hat(ts, 0.055, bus);
+        if (!note) return;
+        const accent = (i === 0 || i === pattern.length - 1 || i === pattern.length - 2 || (c === RIFF_MIN_COMBO && i === 6));
+        const dur = accent ? step * 1.62 : step * 0.72;
+        powerChord(input, ts, mtof(note + transpose), dur, accent ? 0.4 : 0.31, accent);
+      });
+      if (pattern.length > 8) {
+        snare(t + 14 * step, 0.13, bus);
+        tom(t + 15 * step, 130, 0.24, 0.2, bus);
+      }
+
+      // Let the last chord ring, then fade the bus and disconnect it.
+      const end = t + total + 0.55;
+      bus.gain.setValueAtTime(0.9, t + total);
+      bus.gain.linearRampToValueAtTime(0.0001, end);
+      setTimeout(() => {
+        if (activeRiff && activeRiff.bus === bus) activeRiff = null;
+        try { bus.disconnect(); } catch (e) {}
+      }, (total + 0.7) * 1000);
+    }
+
+    // ---- Public sounds ----
+    function popDrum(c) {
+      if (!ready()) return;
+      const t = ac.currentTime + 0.008;
+      kick(t, 0.6, 155, 48, 0.28);
+      const toms = [98, 110, 123.5, 130.8, 146.8, 164.8, 185, 196, 220, 246.9, 261.6, 293.7];
+      tom(t, toms[Math.min(c - 1, toms.length - 1)], 0.36, 0.32);
+      snare(t, c >= 4 ? 0.2 : 0.15);
+      const bells = [880, 987.77, 1108.73, 1318.5, 1479.98, 1760, 1975.5, 2217.5];
+      bell(t + 0.01, bells[(c - 1) % bells.length], 0.075, 0.24);
+      if (c >= RIFF_MIN_COMBO) startRiff(c);
+    }
+
+    // Soft taps while the truck rests. 4-beat pattern: thump, tick, thump, tom.
+    function softTap(i) {
+      if (!ready()) return;
+      const t = ac.currentTime + 0.012, beat = ((i % 4) + 4) % 4;
+      if (beat === 0) kick(t, 0.16, 92, 52, 0.3);
+      else if (beat === 2) kick(t, 0.115, 108, 56, 0.25);
+      else tom(t, beat === 1 ? 130.8 : 155.6, 0.085, 0.24);
+      noiseBurst(t, 0.016, 0.05, 'highpass', 5200, 0.5, master);
+    }
+
+    function intro() {
+      if (!ready()) return;
+      const t = ac.currentTime + 0.01;
+      kick(t, 0.38, 130, 50, 0.24);
+      bell(t + 0.02, 392, 0.07, 0.3);
+      bell(t + 0.13, 523.25, 0.08, 0.38);
+    }
+
+    function toggleOnChime() {
+      if (!ready()) return;
+      const t = ac.currentTime + 0.01;
+      bell(t, 659.25, 0.08, 0.25);
+    }
+
+    // A soft two-note chime when a player picks the truck or the snake.
+    function pick() {
+      if (!ready()) return;
+      const t = ac.currentTime + 0.01;
+      bell(t, 523.25, 0.075, 0.2);
+      bell(t + 0.07, 783.99, 0.085, 0.28);
+    }
+
+    // Level up: a snare roll, a crash, rising bells, then a big triumphant riff.
+    function levelUp() {
+      if (!ready()) return;
+      const t = ac.currentTime + 0.01;
+      for (let i = 0; i < 7; i++) snare(t + i * 0.055, 0.07 + i * 0.022);
+      kick(t + 0.42, 0.55, 140, 46, 0.3);
+      crash(t + 0.42, 0.26, 0.9);
+      const notes = [523.25, 659.25, 783.99, 1046.5];
+      notes.forEach((f, i) => bell(t + 0.1 + i * 0.085, f, 0.09, 0.42));
+      startRiff(4, 0.5);
+    }
+
+    // Turbo Star grabbed: a quick sparkle run, a kick, a crash and an urgent riff.
+    function turbo() {
+      if (!ready()) return;
+      const t = ac.currentTime + 0.01;
+      const notes = [659.25, 880, 1108.73, 1318.5, 1760];
+      notes.forEach((f, i) => bell(t + i * 0.05, f, 0.085, 0.3));
+      kick(t + 0.02, 0.5, 150, 48, 0.26);
+      crash(t + 0.26, 0.18, 0.5);
+      startRiff(3, 0.3);
+    }
+
+    // A soft two-note chime when the Turbo Star pops onto the lawn.
+    function starAppear() {
+      if (!ready()) return;
+      const t = ac.currentTime + 0.01;
+      bell(t, 880, 0.07, 0.3);
+      bell(t + 0.11, 1318.5, 0.08, 0.4);
+    }
+
+    return {
+      unlock, wake, setEnabled,
+      pop: (c) => schedule(() => popDrum(c)),
+      softTap: (i) => schedule(() => softTap(i)),
+      intro: () => schedule(intro),
+      toggleOnChime: () => schedule(toggleOnChime),
+      pick: () => schedule(pick),
+      levelUp: () => schedule(levelUp),
+      turbo: () => schedule(turbo),
+      starAppear: () => schedule(starAppear),
+      info: () => ({ hasContext: !!ac, state: ac ? ac.state : 'none', pending: pending.length }),
+    };
+  })();
+
+  // =====================================================================
+  //  RESIZE AND LAYOUT
+  // =====================================================================
+  function soundButtonInfo() {
+    const r = clamp(Math.min(W, H) * 0.037, 25, 32);
+    return { x: W - 15 - r, y: 15 + r, r };
+  }
+  function hitSoundButton(x, y) {
+    const b = soundButtonInfo();
+    return Math.hypot(x - b.x, y - b.y) <= b.r + 11;
+  }
+  // Is the point on one of the title's TRUCK / SNAKE buttons?
+  function hitModeButton(x, y) {
+    if (!titleLayout || !titleLayout.modeButtons) return null;
+    for (const key of ['truck', 'snake']) {
+      const b = titleLayout.modeButtons[key];
+      if (Math.hypot(x - b.x, y - b.y) <= b.r + 12) return key;
+      // The name tag above the circle counts too.
+      if (Math.abs(x - b.x) <= b.r + 6 && y >= b.y - b.r - 26 && y <= b.y - b.r + 4) return key;
+    }
+    return null;
+  }
+  function selectMode(m) {
+    if (m !== 'truck' && m !== 'snake') return;
+    mode = m;
+    modePulse = 1;
+    Sound.pick();
+    try { localStorage.setItem('beebe-boys-mode', mode); } catch (e) { /* ignore */ }
+  }
+  function pumpkinRadius() { return clamp(35 * S, 23, 44); }
+  function powerupRadius() { return clamp(31 * S, 21, 38); }
+  function playerBounds() {
+    // The snake is slimmer and slightly taller than a truck.
+    if (mode === 'snake') {
+      const hw = (84 + ((gameState === 'title' ? 0 : levelTier(level)) >= 2 ? 12 : 0)) * S; // horns need room
+      const minX = hw + 3, maxX = Math.max(minX, W - hw - 3);
+      const minY = playTop + 34 * S;
+      const maxY = Math.max(minY, H - 64 * S - 5);
+      return { minX, maxX, minY, maxY };
+    }
+    // Later trucks are longer: the bull bar sticks out front and the rocket sticks out back.
+    const tier = gameState === 'title' ? 0 : levelTier(level);
+    const left = (TRUCK.halfW + (tier >= 3 ? 40 : 0)) * S;
+    const right = (TRUCK.halfW + (tier >= 2 ? 40 : 0)) * S;
+    const minX = left + 3, maxX = Math.max(minX, W - right - 3);
+    const minY = playTop + 24 * S;
+    const maxY = Math.max(minY, H - TRUCK.bottom * S - 5);
+    return { minX, maxX, minY, maxY };
+  }
+  function pumpkinBounds(r) {
+    const minX = r + 12, maxX = Math.max(minX, W - r - 12);
+    const minY = playTop + r * 0.55, maxY = Math.max(minY, H - r - 12);
+    return { minX, maxX, minY, maxY };
+  }
+
+  function resize() {
+    resizeQueued = false;
+    W = Math.max(280, canvas.clientWidth || window.innerWidth);
+    H = Math.max(280, canvas.clientHeight || window.innerHeight);
+    DPR = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.round(W * DPR);
+    canvas.height = Math.round(H * DPR);
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+    S = clamp(Math.min(W / 700, H / 640), 0.58, 1.32);
+    horizon = H * 0.43;
+    playTop = horizon + 14 * S;
+
+    buildBackground();
+    makeFireflies();
+    layoutTitle();
+
+    if (gameState === 'title') {
+      player.x = titleLayout.truckX; player.y = titleLayout.truckY;
+      player.vx = player.vy = 0; player.facing = 1; player.susp = 0; player.suspV = 0;
+    } else {
+      const b = playerBounds();
+      player.x = clamp(player.x, b.minX, b.maxX);
+      player.y = clamp(player.y, b.minY, b.maxY);
+      const r = pumpkinRadius(), pb = pumpkinBounds(r);
+            while (pumpkins.length < MIN_PUMPKINS) pumpkins.push(makePumpkin(r, true));
+      for (const p of pumpkins) {
+        p.r = r; p.x = clamp(p.x, pb.minX, pb.maxX); p.y = clamp(p.y, pb.minY, pb.maxY); p.anim = 1;
+      }
+      if (powerup) {
+        powerup.r = powerupRadius();
+        const ub = pumpkinBounds(powerup.r);
+        powerup.x = clamp(powerup.x, ub.minX, ub.maxX); powerup.y = clamp(powerup.y, ub.minY, ub.maxY);
+      }
+      if (mode === 'snake') resetSnakeTrail();
+    }
+  }
+  function queueResize() {
+    if (resizeQueued) return;
+    resizeQueued = true;
+    requestAnimationFrame(resize);
+  }
+
+  // =====================================================================
+  //  DRAWING HELPERS
+  // =====================================================================
+  function roundRect(c, x, y, w, h, r) {
+    r = Math.min(r, Math.abs(w) / 2, Math.abs(h) / 2);
+    c.beginPath();
+    c.moveTo(x + r, y);
+    c.lineTo(x + w - r, y); c.quadraticCurveTo(x + w, y, x + w, y + r);
+    c.lineTo(x + w, y + h - r); c.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+    c.lineTo(x + r, y + h); c.quadraticCurveTo(x, y + h, x, y + h - r);
+    c.lineTo(x, y + r); c.quadraticCurveTo(x, y, x + r, y);
+    c.closePath();
+  }
+  function fillRoundRect(c, x, y, w, h, r, fill, stroke, lw) {
+    roundRect(c, x, y, w, h, r);
+    if (fill) { c.fillStyle = fill; c.fill(); }
+    if (stroke) { c.strokeStyle = stroke; c.lineWidth = lw || 3; c.stroke(); }
+  }
+  function starPath(c, cx, cy, points, outer, inner, rot) {
+    c.beginPath();
+    for (let i = 0; i < points * 2; i++) {
+      const a = (rot || 0) + i * Math.PI / points - Math.PI / 2;
+      const rr = i % 2 ? inner : outer;
+      const x = cx + Math.cos(a) * rr, y = cy + Math.sin(a) * rr;
+      if (i === 0) c.moveTo(x, y); else c.lineTo(x, y);
+    }
+    c.closePath();
+  }
+  function heartPath(c, x, y, s) {
+    c.beginPath();
+    c.moveTo(x, y + s * 0.38);
+    c.bezierCurveTo(x - s * 0.95, y - s * 0.25, x - s * 0.45, y - s * 0.95, x, y - s * 0.38);
+    c.bezierCurveTo(x + s * 0.45, y - s * 0.95, x + s * 0.95, y - s * 0.25, x, y + s * 0.38);
+    c.closePath();
+  }
+  function drawsBolt(c, x, y, s, rot, fill, stroke) {
+    c.save(); c.translate(x, y); c.rotate(rot || 0); c.scale(s, s);
+    c.beginPath();
+    c.moveTo(0.18, -1); c.lineTo(-0.55, 0.08); c.lineTo(-0.08, 0.08);
+    c.lineTo(-0.25, 1); c.lineTo(0.55, -0.22); c.lineTo(0.05, -0.22); c.closePath();
+    if (fill) { c.fillStyle = fill; c.fill(); }
+    if (stroke) { c.strokeStyle = stroke; c.lineWidth = 0.2 / Math.max(0.45, s * 0.06); c.lineJoin = 'round'; c.stroke(); }
+    c.restore();
+  }
+
+  // =====================================================================
+  //  WORLDS — one colour palette for each graveyard theme
+  // =====================================================================
+  // Spooky Night is the original look and is always used on the title screen.
+  const BASE_THEME = {
+    name: 'Spooky Night',
+    sky: ['#10072f', '#291062', '#4b1b85', '#7c2c9b', '#b54a98', '#e06b86'],
+    starA: '#ffe59a', starB: '#ffc7ea', starC: '#ffffff',
+    cloudA: '190,130,235', cloudB: '130,70,190', cloudC: '90,40,150',
+    moonGlow: ['255,224,130', '255,190,110', '255,180,100'],
+    moon: ['#fffbd6', '#ffe88a', '#ffc95a', '#f4a84a'], moonLine: '#b9653a', moonCrater: 'rgba(214,148,64,0.42)',
+    aurora: null,
+    hills: ['#3b1a72', '#26104f'],
+    ground: ['#2c1558', '#1d0d3e', '#110724'],
+    patchA: 'rgba(85,45,135,0.16)', patchB: 'rgba(55,25,100,0.22)',
+    pathA: 'rgba(104,64,152,0.36)', pathB: 'rgba(78,44,122,0.5)',
+    fog: '185,150,235', fence: 'rgba(15,7,36,0.9)',
+    stoneShadow: 'rgba(10,4,26,0.45)', stone: ['#9381c9', '#6553a0', '#3a2a68'], cross: ['#9a88cf', '#493778'],
+    stoneLine: '#1c0f3e', stoneInk: 'rgba(20,10,48,0.58)', stoneInk2: 'rgba(20,10,48,0.5)',
+    stoneHi: 'rgba(255,255,255,0.22)', stoneCrack: 'rgba(20,10,48,0.55)',
+    treeMid: '#241049', treeSide: '#150a32',
+    grassA: 'rgba(125,92,200,0.42)', grassB: 'rgba(72,46,130,0.55)', bone: 'rgba(215,198,240,0.38)',
+    vignette: '8,3,22',
+  };
+  function makeTheme(over) { return Object.assign({}, BASE_THEME, over); }
+  const THEMES = [
+    BASE_THEME,
+    makeTheme({
+      name: 'Golden Dusk',
+      sky: ['#2a1046', '#6b1e5a', '#b3305a', '#e8603c', '#ffa63d', '#ffe07a'],
+      starA: '#fff2b8', starB: '#ffd0a0', starC: '#ffffff',
+      cloudA: '255,170,120', cloudB: '220,110,100', cloudC: '160,60,90',
+      moonGlow: ['255,230,150', '255,170,100', '255,140,80'],
+      moon: ['#fffde0', '#ffe88a', '#ffc95a', '#f08a3c'], moonLine: '#a84a2e', moonCrater: 'rgba(220,130,70,0.42)',
+      hills: ['#7a2c4e', '#4a1a3c'],
+      ground: ['#4a1d3a', '#2c1028', '#190818'],
+      patchA: 'rgba(170,80,96,0.16)', patchB: 'rgba(110,44,70,0.22)',
+      pathA: 'rgba(210,120,86,0.34)', pathB: 'rgba(150,74,62,0.48)',
+      fog: '255,196,150', fence: 'rgba(30,10,24,0.9)',
+      stoneShadow: 'rgba(28,8,24,0.45)', stone: ['#eab08e', '#b06a62', '#6c3848'], cross: ['#f0c0a0', '#8a4a4a'],
+      stoneLine: '#34122a', stoneInk: 'rgba(48,14,34,0.6)', stoneInk2: 'rgba(48,14,34,0.5)',
+      stoneHi: 'rgba(255,240,220,0.28)', stoneCrack: 'rgba(48,14,34,0.55)',
+      treeMid: '#4a1a3c', treeSide: '#2a0f2a',
+      grassA: 'rgba(255,180,120,0.42)', grassB: 'rgba(170,84,80,0.55)', bone: 'rgba(255,232,204,0.42)',
+      vignette: '26,8,22',
+    }),
+    makeTheme({
+      name: 'Slime Swamp',
+      sky: ['#04201e', '#0b3a30', '#14604a', '#1f8a52', '#5cc25a', '#b8ec6a'],
+      starA: '#e6ffb0', starB: '#b8ffd0', starC: '#ffffff',
+      cloudA: '110,220,150', cloudB: '60,160,110', cloudC: '20,90,70',
+      moonGlow: ['220,255,160', '150,230,130', '120,210,110'],
+      moon: ['#fbffe0', '#e2ffb4', '#bff08c', '#90cc6c'], moonLine: '#4a7a3a', moonCrater: 'rgba(120,170,90,0.42)',
+      hills: ['#14503a', '#0a3226'],
+      ground: ['#10382c', '#082420', '#04120f'],
+      patchA: 'rgba(60,150,104,0.18)', patchB: 'rgba(34,92,70,0.24)',
+      pathA: 'rgba(120,186,112,0.3)', pathB: 'rgba(74,124,82,0.45)',
+      fog: '160,240,180', fence: 'rgba(5,24,18,0.9)',
+      stoneShadow: 'rgba(4,18,14,0.45)', stone: ['#a8cfa4', '#669876', '#38604e'], cross: ['#c0e0b4', '#4c7a5c'],
+      stoneLine: '#0c2a20', stoneInk: 'rgba(10,34,24,0.6)', stoneInk2: 'rgba(10,34,24,0.5)',
+      stoneHi: 'rgba(240,255,230,0.24)', stoneCrack: 'rgba(10,34,24,0.55)',
+      treeMid: '#0c362a', treeSide: '#061e18',
+      grassA: 'rgba(130,236,150,0.42)', grassB: 'rgba(52,132,92,0.55)', bone: 'rgba(228,244,214,0.42)',
+      vignette: '3,16,13',
+    }),
+    makeTheme({
+      name: 'Candy Sky',
+      sky: ['#3a1466', '#7a2296', '#c23aa8', '#f25fb0', '#ff9ccb', '#ffe1a8'],
+      starA: '#fff6c8', starB: '#ffffff', starC: '#ffffff',
+      cloudA: '255,200,240', cloudB: '240,140,210', cloudC: '200,90,170',
+      moonGlow: ['255,210,240', '255,160,220', '255,150,200'],
+      moon: ['#fffde8', '#ffe0f0', '#ffb8dc', '#f58ac0'], moonLine: '#a04a86', moonCrater: 'rgba(220,130,180,0.4)',
+      hills: ['#7a2a8e', '#52206e'],
+      ground: ['#5a2480', '#3a1860', '#220d3e'],
+      patchA: 'rgba(210,120,220,0.16)', patchB: 'rgba(130,60,150,0.22)',
+      pathA: 'rgba(236,150,214,0.32)', pathB: 'rgba(176,96,174,0.46)',
+      fog: '255,206,240', fence: 'rgba(36,10,54,0.9)',
+      stoneShadow: 'rgba(30,8,44,0.45)', stone: ['#ffd0ec', '#e08ac0', '#9a4a90'], cross: ['#ffe0f4', '#b06aa4'],
+      stoneLine: '#40124e', stoneInk: 'rgba(64,18,78,0.6)', stoneInk2: 'rgba(64,18,78,0.5)',
+      stoneHi: 'rgba(255,245,255,0.34)', stoneCrack: 'rgba(64,18,78,0.55)',
+      treeMid: '#52206e', treeSide: '#35104e',
+      grassA: 'rgba(255,176,232,0.42)', grassB: 'rgba(190,92,172,0.55)', bone: 'rgba(255,238,250,0.42)',
+      vignette: '28,8,42',
+    }),
+    makeTheme({
+      name: 'Galaxy Graveyard',
+      sky: ['#03041c', '#0a0f3c', '#141e66', '#24338c', '#3f4fb8', '#7a6fe0'],
+      starA: '#bfe0ff', starB: '#e0c8ff', starC: '#ffffff',
+      cloudA: '120,140,255', cloudB: '80,90,220', cloudC: '40,40,150',
+      moonGlow: ['170,200,255', '130,150,255', '110,120,255'],
+      moon: ['#f6f9ff', '#d6e4ff', '#aec6ff', '#8098ec'], moonLine: '#4a58a8', moonCrater: 'rgba(110,130,200,0.42)',
+      aurora: ['92,255,200', '122,168,255', '199,139,255'],
+      hills: ['#1c1a5c', '#100e3c'],
+      ground: ['#161446', '#0c0a2c', '#050418'],
+      patchA: 'rgba(90,100,230,0.18)', patchB: 'rgba(54,54,164,0.24)',
+      pathA: 'rgba(120,130,244,0.3)', pathB: 'rgba(76,76,186,0.46)',
+      fog: '160,180,255', fence: 'rgba(6,6,28,0.9)',
+      stoneShadow: 'rgba(2,2,14,0.5)', stone: ['#c0ccff', '#7e88dc', '#46469c'], cross: ['#d8e0ff', '#5c5cb0'],
+      stoneLine: '#12103c', stoneInk: 'rgba(18,16,60,0.62)', stoneInk2: 'rgba(18,16,60,0.5)',
+      stoneHi: 'rgba(235,240,255,0.26)', stoneCrack: 'rgba(18,16,60,0.55)',
+      treeMid: '#100e3c', treeSide: '#080626',
+      grassA: 'rgba(140,164,255,0.42)', grassB: 'rgba(70,82,192,0.55)', bone: 'rgba(222,232,255,0.42)',
+      vignette: '2,2,14',
+    }),
+  ];
+
+  // =====================================================================
+  //  BACKGROUND — painted once per resize, then reused every frame
+  // =====================================================================
+  function buildBackground() {
+    const bg = document.createElement('canvas');
+    bg.width = Math.round(W * DPR); bg.height = Math.round(H * DPR);
+    const c = bg.getContext('2d');
+    c.setTransform(DPR, 0, 0, DPR, 0, 0);
+    const rng = mulberry32(20261031);
+    const hs = horizon;
+    const theme = gameState === 'title' ? THEMES[0] : THEMES[worldForLevel(level)];
+
+    // ----- Sky: deep colour at the top, warm glow at the horizon -----
+    const sky = c.createLinearGradient(0, 0, 0, hs + 30);
+    sky.addColorStop(0, theme.sky[0]);
+    sky.addColorStop(0.32, theme.sky[1]);
+    sky.addColorStop(0.6, theme.sky[2]);
+    sky.addColorStop(0.82, theme.sky[3]);
+    sky.addColorStop(0.94, theme.sky[4]);
+    sky.addColorStop(1, theme.sky[5]);
+    c.fillStyle = sky; c.fillRect(0, 0, W, hs + 32);
+
+    // Galaxy Graveyard: soft aurora ribbons shimmering in the sky.
+    if (theme.aurora) {
+      for (let i = 0; i < theme.aurora.length; i++) {
+        const col = theme.aurora[i], baseY = hs * (0.2 + i * 0.15), amp = hs * (0.075 + i * 0.02);
+        const g = c.createLinearGradient(0, baseY - amp * 2.4, 0, baseY + amp * 2.4);
+        g.addColorStop(0, 'rgba(' + col + ',0)');
+        g.addColorStop(0.55, 'rgba(' + col + ',0.3)');
+        g.addColorStop(1, 'rgba(' + col + ',0)');
+        c.fillStyle = g;
+        c.beginPath();
+        for (let x = -20; x <= W + 20; x += 22) {
+          const yy = baseY + Math.sin(x / W * 5.4 + i * 1.9) * amp + Math.sin(x / W * 11.5 + i * 0.7) * amp * 0.35;
+          if (x === -20) c.moveTo(x, yy); else c.lineTo(x, yy);
+        }
+        for (let x = W + 20; x >= -20; x -= 22) {
+          c.lineTo(x, baseY - amp * 1.9 + Math.sin(x / W * 4.2 + i * 2.6) * amp * 0.7);
+        }
+        c.closePath(); c.fill();
+      }
+    }
+
+    // ----- Moon geometry (stars stay out of its glow) -----
+    // On tall title screens the moon sits high in the open sky, above the title.
+    // During play it moves to its usual spot in the upper-right sky.
+    const moonR = clamp(Math.min(W, H) * 0.102, 40, 90);
+    const tallTitle = gameState === 'title' && H > W * 1.15;
+    let moonX, moonY;
+    if (tallTitle) {
+      const small = W < 560;
+      moonX = W * (small ? 0.74 : 0.69);
+      moonY = small ? Math.max(moonR + 62, hs * 0.30) : Math.max(moonR + 20, hs * 0.215);
+    } else {
+      moonX = W * (W / H < 0.75 ? 0.78 : 0.80);
+      moonY = Math.max(moonR + 56, hs * 0.42);
+    }
+
+    // ----- Stars -----
+    const starCount = Math.round(clamp(W * hs / 5200, 34, 130));
+    twinkles = [];
+    for (let i = 0; i < starCount; i++) {
+      const x = rng() * W, y = rng() * hs * 0.82;
+      const dm = Math.hypot(x - moonX, y - moonY);
+      if (dm < moonR * 1.45) continue;
+      const rr = 0.7 + rng() * 1.9;
+      const alpha = 0.3 + rng() * 0.65;
+      c.fillStyle = rng() < 0.22 ? theme.starA : rng() < 0.3 ? theme.starB : theme.starC;
+      c.globalAlpha = alpha;
+      c.beginPath(); c.arc(x, y, rr, 0, TAU); c.fill();
+      if (rr > 2.1) {
+        c.strokeStyle = c.fillStyle; c.lineWidth = 1.2; c.globalAlpha = alpha * 0.7;
+        c.beginPath(); c.moveTo(x - rr * 3.2, y); c.lineTo(x + rr * 3.2, y); c.moveTo(x, y - rr * 3.2); c.lineTo(x, y + rr * 3.2); c.stroke();
+      }
+      c.globalAlpha = 1;
+      if (twinkles.length < 11 && rr > 1.25 && y < hs * 0.55 && dm > moonR * 2.1) {
+        twinkles.push({ x, y, r: rr * 2.2, phase: rng() * TAU, speed: 1.2 + rng() * 1.8 });
+      }
+    }
+
+    // ----- Soft purple cloud wisps behind the moon -----
+    function cloud(cx, cy, scale, alpha) {
+      const g = c.createRadialGradient(cx, cy, 0, cx, cy, 120 * scale);
+      g.addColorStop(0, 'rgba(' + theme.cloudA + ',' + alpha + ')');
+      g.addColorStop(0.55, 'rgba(' + theme.cloudB + ',' + alpha * 0.55 + ')');
+      g.addColorStop(1, 'rgba(' + theme.cloudC + ',0)');
+      c.fillStyle = g;
+      c.save(); c.translate(cx, cy); c.scale(2.2, 0.6); c.beginPath(); c.arc(0, 0, 120 * scale, 0, TAU); c.fill(); c.restore();
+    }
+    cloud(W * 0.14, hs * 0.56, 0.85, 0.22);
+    cloud(W * 0.68, hs * 0.60, 1.1, 0.18);
+    cloud(moonX - moonR * 0.9, moonY + moonR * 0.45, 1.0, 0.18);
+    cloud(W * 0.42, hs * 0.30, 0.75, 0.12);
+
+    // ----- Big smiling moon -----
+    const glow = c.createRadialGradient(moonX, moonY, moonR * 0.7, moonX, moonY, moonR * 2.6);
+    glow.addColorStop(0, 'rgba(' + theme.moonGlow[0] + ',0.34)');
+    glow.addColorStop(0.45, 'rgba(' + theme.moonGlow[1] + ',0.13)');
+    glow.addColorStop(1, 'rgba(' + theme.moonGlow[2] + ',0)');
+    c.fillStyle = glow; c.beginPath(); c.arc(moonX, moonY, moonR * 2.6, 0, TAU); c.fill();
+
+    c.save();
+    c.translate(moonX, moonY);
+    const moonFill = c.createRadialGradient(-moonR * 0.35, -moonR * 0.4, moonR * 0.1, 0, 0, moonR * 1.05);
+    moonFill.addColorStop(0, theme.moon[0]); moonFill.addColorStop(0.45, theme.moon[1]); moonFill.addColorStop(0.86, theme.moon[2]); moonFill.addColorStop(1, theme.moon[3]);
+    c.fillStyle = moonFill; c.strokeStyle = theme.moonLine; c.lineWidth = moonR * 0.055;
+    c.beginPath(); c.arc(0, 0, moonR, 0, TAU); c.fill(); c.stroke();
+    // Craters
+    c.fillStyle = theme.moonCrater;
+    const craters = [[-0.46, -0.48, 0.17, 0.12], [0.48, -0.52, 0.12, 0.1], [-0.55, 0.3, 0.11, 0.08], [0.52, 0.38, 0.15, 0.1], [0.04, -0.63, 0.09, 0.06]];
+    for (const [cx, cy, rx, ry] of craters) { c.beginPath(); c.ellipse(cx * moonR, cy * moonR, rx * moonR, ry * moonR, -0.3, 0, TAU); c.fill(); }
+    // Rosy cheeks
+    c.fillStyle = 'rgba(255,120,130,0.38)';
+    c.beginPath(); c.ellipse(-0.52 * moonR, 0.14 * moonR, 0.16 * moonR, 0.1 * moonR, 0, 0, TAU); c.fill();
+    c.beginPath(); c.ellipse(0.52 * moonR, 0.14 * moonR, 0.16 * moonR, 0.1 * moonR, 0, 0, TAU); c.fill();
+    // Happy closed eyes
+    c.strokeStyle = '#5a2a6e'; c.lineWidth = moonR * 0.085; c.lineCap = 'round';
+    c.beginPath(); c.arc(-0.32 * moonR, -0.14 * moonR, 0.14 * moonR, Math.PI * 1.12, Math.PI * 1.88); c.stroke();
+    c.beginPath(); c.arc(0.32 * moonR, -0.14 * moonR, 0.14 * moonR, Math.PI * 1.12, Math.PI * 1.88); c.stroke();
+    // Big friendly smile
+    c.beginPath(); c.moveTo(-0.43 * moonR, 0.2 * moonR); c.quadraticCurveTo(0, 0.7 * moonR, 0.43 * moonR, 0.2 * moonR); c.stroke();
+    c.fillStyle = 'rgba(255,255,255,0.22)';
+    c.beginPath(); c.ellipse(-0.28 * moonR, -0.6 * moonR, 0.2 * moonR, 0.09 * moonR, -0.5, 0, TAU); c.fill();
+    c.restore();
+
+    // ----- Far hills -----
+    function hill(baseY, amp, phase, color) {
+      c.fillStyle = color; c.beginPath(); c.moveTo(-10, hs + 40);
+      for (let x = -10; x <= W + 20; x += 18) {
+        const y = baseY + Math.sin(x / W * 8.5 + phase) * amp + Math.sin(x / W * 21 + phase * 2.3) * amp * 0.32;
+        c.lineTo(x, y);
+      }
+      c.lineTo(W + 20, hs + 50); c.closePath(); c.fill();
+    }
+    hill(hs - 2, 13, 0.6, theme.hills[0]);
+    hill(hs + 10, 9, 3.4, theme.hills[1]);
+
+    // ----- Graveyard ground -----
+    const ground = c.createLinearGradient(0, hs + 8, 0, H);
+    ground.addColorStop(0, theme.ground[0]);
+    ground.addColorStop(0.32, theme.ground[1]);
+    ground.addColorStop(1, theme.ground[2]);
+    c.fillStyle = ground; c.fillRect(0, hs + 12, W, H - hs - 12);
+
+    // Lawn light patches for depth
+    for (let i = 0; i < 9; i++) {
+      const x = rng() * W, y = hs + 30 + rng() * (H - hs - 40);
+      const rx = 70 + rng() * 190, ry = 12 + rng() * 24;
+      c.fillStyle = i % 2 ? theme.patchA : theme.patchB;
+      c.beginPath(); c.ellipse(x, y, rx * (W / 800 + 0.4), ry, -0.05, 0, TAU); c.fill();
+    }
+    // Winding dirt path
+    c.save();
+    const pathGrad = c.createLinearGradient(0, hs, 0, H);
+    pathGrad.addColorStop(0, theme.pathA); pathGrad.addColorStop(1, theme.pathB);
+    c.fillStyle = pathGrad;
+    c.beginPath();
+    c.moveTo(W * 0.46, hs + 10);
+    c.bezierCurveTo(W * 0.66, hs + 70, W * 0.34, hs + (H - hs) * 0.42, W * 0.52, hs + (H - hs) * 0.62);
+    c.bezierCurveTo(W * 0.68, hs + (H - hs) * 0.8, W * 0.28, H - 40, W * 0.2, H + 20);
+    c.lineTo(W * 0.9, H + 20);
+    c.bezierCurveTo(W * 0.82, H - 70, W * 0.9, hs + (H - hs) * 0.72, W * 0.64, hs + (H - hs) * 0.55);
+    c.bezierCurveTo(W * 0.52, hs + (H - hs) * 0.36, W * 0.76, hs + 70, W * 0.53, hs + 10);
+    c.closePath(); c.fill();
+    c.restore();
+
+    // Dark clouds of fog hugging the horizon
+    for (let i = 0; i < 5; i++) {
+      const fx = (i + 0.3 + rng() * 0.4) / 5 * W, fy = hs + 12 + rng() * 26, fr = 70 + rng() * 90;
+      const fg = c.createRadialGradient(fx, fy, 0, fx, fy, fr);
+      fg.addColorStop(0, 'rgba(' + theme.fog + ',0.16)'); fg.addColorStop(1, 'rgba(' + theme.fog + ',0)');
+      c.fillStyle = fg; c.beginPath(); c.ellipse(fx, fy, fr * 1.6, fr * 0.34, 0, 0, TAU); c.fill();
+    }
+
+    // ----- Crooked iron fence pieces along the horizon -----
+    function fence(x0, x1, y0, sc) {
+      c.save();
+      c.strokeStyle = theme.fence; c.fillStyle = theme.fence; c.lineCap = 'round';
+      const step = 17 * sc, h = 36 * sc;
+      c.lineWidth = 3.2 * sc;
+      c.beginPath();
+      c.moveTo(x0, y0 - h * 0.28); c.lineTo(x1, y0 - h * 0.28);
+      c.moveTo(x0, y0 - h * 0.74); c.lineTo(x1, y0 - h * 0.74);
+      c.stroke();
+      let n = 0;
+      for (let x = x0; x <= x1; x += step, n++) {
+        const tilt = Math.sin(n * 1.7 + x) * 0.09;
+        c.save(); c.translate(x, y0 + Math.sin(n * 2.1) * 2 * sc); c.rotate(tilt);
+        c.fillRect(-2.2 * sc, -h, 4.4 * sc, h + 3 * sc);
+        c.beginPath(); c.moveTo(-5.5 * sc, -h); c.lineTo(0, -h - 10 * sc); c.lineTo(5.5 * sc, -h); c.closePath(); c.fill();
+        c.restore();
+      }
+      c.restore();
+    }
+    fence(W * 0.08, W * 0.31, hs + 18, S);
+    fence(W * 0.70, W * 0.93, hs + 22, S);
+
+    // ----- Crooked tombstones -----
+    function tombstone(x, baseY, h, tilt, kind, seed) {
+      const tr = mulberry32(seed);
+      const w = h * (0.68 + tr() * 0.12);
+      c.save(); c.translate(x, baseY); c.rotate(tilt);
+      // mound and shadow
+      c.fillStyle = theme.stoneShadow;
+      c.beginPath(); c.ellipse(0, 3, w * 0.72, h * 0.11, 0, 0, TAU); c.fill();
+      const grad = c.createLinearGradient(-w / 2, -h, w / 2, 0);
+      grad.addColorStop(0, theme.stone[0]); grad.addColorStop(0.45, theme.stone[1]); grad.addColorStop(1, theme.stone[2]);
+      c.fillStyle = grad; c.strokeStyle = theme.stoneLine; c.lineWidth = Math.max(3, h * 0.06); c.lineJoin = 'round';
+      if (kind === 0) {
+        // classic rounded-top stone, slightly lumpy
+        c.beginPath();
+        c.moveTo(-w / 2, 0); c.lineTo(-w / 2 - w * 0.03, -h * 0.58);
+        c.quadraticCurveTo(-w / 2, -h, 0, -h);
+        c.quadraticCurveTo(w / 2, -h, w / 2 + w * 0.02, -h * 0.58);
+        c.lineTo(w / 2, 0); c.closePath(); c.fill(); c.stroke();
+        c.fillStyle = theme.stoneInk;
+        c.font = '900 ' + (h * 0.23) + 'px ' + FONT; c.textAlign = 'center'; c.textBaseline = 'middle';
+        c.fillText('RIP', 0, -h * 0.5);
+        c.strokeStyle = theme.stoneInk2; c.lineWidth = Math.max(1.4, h * 0.028);
+        c.beginPath(); c.moveTo(-w * 0.12, -h * 0.34); c.lineTo(0, -h * 0.26); c.lineTo(-w * 0.05, -h * 0.2); c.stroke();
+      } else if (kind === 1) {
+        // crooked cross
+        const aw = w * 0.34, ah = h * 0.86;
+        const cg = c.createLinearGradient(-aw, -h, aw, 0);
+        cg.addColorStop(0, theme.cross[0]); cg.addColorStop(1, theme.cross[1]);
+        c.fillStyle = cg;
+        c.beginPath();
+        c.moveTo(-aw / 2, 0); c.lineTo(-aw / 2, -h * 0.64); c.lineTo(-w / 2, -h * 0.64);
+        c.lineTo(-w / 2, -h * 0.64 - ah * 0.24); c.lineTo(-aw / 2, -h * 0.64 - ah * 0.24);
+        c.lineTo(-aw / 2, -ah); c.quadraticCurveTo(0, -ah - h * 0.06, aw / 2, -ah);
+        c.lineTo(aw / 2, -h * 0.64 - ah * 0.24); c.lineTo(w / 2, -h * 0.64 - ah * 0.24);
+        c.lineTo(w / 2, -h * 0.64); c.lineTo(aw / 2, -h * 0.64); c.lineTo(aw / 2, 0); c.closePath();
+        c.fill(); c.stroke();
+      } else {
+        // pointy-top stone with a little heart
+        c.beginPath();
+        c.moveTo(-w / 2, 0); c.lineTo(-w / 2, -h * 0.56);
+        c.quadraticCurveTo(-w * 0.36, -h * 0.86, 0, -h);
+        c.quadraticCurveTo(w * 0.36, -h * 0.86, w / 2, -h * 0.56);
+        c.lineTo(w / 2, 0); c.closePath(); c.fill(); c.stroke();
+        heartPath(c, 0, -h * 0.58, h * 0.17); c.fillStyle = theme.stoneCrack; c.fill();
+      }
+      // Highlight edge + crack for a friendly, chunky look
+      c.strokeStyle = theme.stoneHi; c.lineWidth = Math.max(2, h * 0.035); c.lineCap = 'round';
+      c.beginPath(); c.moveTo(-w * 0.36, -h * 0.16); c.lineTo(-w * 0.38, -h * (kind === 1 ? 0.52 : 0.66)); c.stroke();
+      c.strokeStyle = theme.stoneCrack; c.lineWidth = Math.max(1.5, h * 0.025);
+      c.beginPath(); c.moveTo(w * 0.18, -h * 0.9); c.lineTo(w * 0.1, -h * 0.74); c.lineTo(w * 0.2, -h * 0.66); c.stroke();
+      c.restore();
+    }
+    const stoneCount = clamp(Math.round(W / (105 * clamp(S, 0.7, 1.2))), 5, 13);
+    for (let i = 0; i < stoneCount; i++) {
+      const x = ((i + 0.25 + rng() * 0.5) / stoneCount) * W;
+      const depth = rng();
+      const baseY = hs + 20 + depth * Math.min(56, (H - hs) * 0.16);
+      const h = (42 + rng() * 28 + depth * 22) * clamp(S, 0.72, 1.15);
+      tombstone(x, baseY, h, (rng() - 0.5) * 0.42, Math.floor(rng() * 3), 1000 + i * 37);
+    }
+
+    // ----- Bare, crooked trees -----
+    function tree(x, baseY, height, seed, color, lean) {
+      const tr = mulberry32(seed);
+      c.save(); c.strokeStyle = color; c.fillStyle = color; c.lineCap = 'round'; c.lineJoin = 'round';
+      // roots
+      c.beginPath(); c.ellipse(x, baseY, height * 0.085, height * 0.022, 0, 0, TAU); c.fill();
+      function limb(x1, y1, angle, len, width, depth) {
+        const bend = (tr() - 0.5) * 0.7;
+        const nx = Math.cos(angle + Math.PI / 2), ny = Math.sin(angle + Math.PI / 2);
+        const x2 = x1 + Math.cos(angle) * len, y2 = y1 + Math.sin(angle) * len;
+        const mx = (x1 + x2) / 2 + nx * bend * len * 0.3, my = (y1 + y2) / 2 + ny * bend * len * 0.3;
+        c.lineWidth = Math.max(1.2, width);
+        c.beginPath(); c.moveTo(x1, y1); c.quadraticCurveTo(mx, my, x2, y2); c.stroke();
+        if (depth <= 0) return;
+        const count = depth > 3 ? 2 : (tr() < 0.5 ? 3 : 2);
+        for (let i = 0; i < count; i++) {
+          const side = i === 0 ? -1 : i === 1 ? 1 : (tr() < 0.5 ? -1 : 1);
+          let a = angle + side * (0.38 + tr() * 0.38) + (tr() - 0.5) * 0.22;
+          a = lerp(a, -Math.PI / 2, 0.16);
+          limb(x2, y2, a, len * (0.62 + tr() * 0.14), width * (0.62 + tr() * 0.1), depth - 1);
+        }
+        // One twig straight ahead keeps the silhouette reaching upward.
+        if (depth >= 2) limb(x2, y2, angle + (tr() - 0.5) * 0.3, len * 0.6, width * 0.58, depth - 2);
+      }
+      limb(x, baseY + 2, -Math.PI / 2 + (lean || 0), height * 0.36, height * 0.085, 5);
+      c.restore();
+    }
+    // Portrait screens get slightly shorter side trees, which keeps the open
+    // sky and the smiling moon clear above the branches.
+    const portraitShape = H > W * 1.15;
+    const sideTreeH = portraitShape
+      ? Math.min(H * 0.43, W * 0.75)
+      : Math.min(H * 0.52, W * 0.95, 520 * S + 80);
+    const sideTreeBase = hs + (portraitShape ? Math.min(70, (H - hs) * 0.16) : Math.min(96, (H - hs) * 0.22));
+    const midTreeH = Math.min(H * 0.27, W * 0.42);
+    tree(W * 0.265, hs + 30 * S, midTreeH, 77, theme.treeMid, 0.08);
+    tree(W * 0.735, hs + 32 * S, midTreeH * 1.05, 91, theme.treeMid, -0.1);
+    tree(W * 0.045, sideTreeBase, sideTreeH, 31, theme.treeSide, 0.06);
+    tree(W * 0.955, sideTreeBase, sideTreeH * 1.04, 57, theme.treeSide, -0.07);
+
+    // ----- Grass tufts and tiny bones on the lawn -----
+    const tufts = Math.round(W / 16);
+    for (let i = 0; i < tufts; i++) {
+      const x = rng() * W, y = hs + 24 + rng() * (H - hs - 20), h = (5 + rng() * 8) * S;
+      c.strokeStyle = rng() < 0.3 ? theme.grassA : theme.grassB;
+      c.lineWidth = Math.max(1.5, 2.2 * S); c.lineCap = 'round';
+      c.beginPath();
+      c.moveTo(x, y); c.quadraticCurveTo(x - h * 0.4, y - h * 0.6, x - h * 0.7, y - h);
+      c.moveTo(x, y); c.quadraticCurveTo(x + h * 0.1, y - h * 0.7, x + h * 0.25, y - h * 1.15);
+      c.moveTo(x, y); c.quadraticCurveTo(x + h * 0.6, y - h * 0.5, x + h * 0.85, y - h * 0.8);
+      c.stroke();
+    }
+    for (let i = 0; i < 4; i++) {
+      const x = rng() * W, y = hs + 50 + rng() * (H - hs - 80), a = (rng() - 0.5) * 1.2, l = (11 + rng() * 8) * S;
+      c.save(); c.translate(x, y); c.rotate(a);
+      c.strokeStyle = theme.bone; c.lineWidth = 3.2 * S; c.lineCap = 'round';
+      c.beginPath(); c.moveTo(-l, 0); c.lineTo(l, 0); c.stroke();
+      c.fillStyle = theme.bone;
+      for (const sx of [-l, l]) { c.beginPath(); c.arc(sx, -l * 0.18, l * 0.2, 0, TAU); c.arc(sx, l * 0.18, l * 0.2, 0, TAU); c.fill(); }
+      c.restore();
+    }
+
+    // ----- Soft vignette to frame the scene -----
+    const vg = c.createRadialGradient(W * 0.5, H * 0.46, Math.min(W, H) * 0.32, W * 0.5, H * 0.5, Math.hypot(W, H) * 0.62);
+    vg.addColorStop(0, 'rgba(' + theme.vignette + ',0)'); vg.addColorStop(0.72, 'rgba(' + theme.vignette + ',0.12)'); vg.addColorStop(1, 'rgba(' + theme.vignette + ',0.55)');
+    c.fillStyle = vg; c.fillRect(0, 0, W, H);
+
+    bgCanvas = bg;
+  }
+
+  // =====================================================================
+  //  TITLE SCREEN LAYOUT
+  // =====================================================================
+  const TITLE_DEDICATION = 'For Ollie Beebe';
+  const TITLE_BYLINE = 'by Uncle Mark';
+
+  function measureCaps(text, size) {
+    ctx.save(); ctx.font = '900 ' + size + 'px ' + FONT;
+    const m = ctx.measureText(text); ctx.restore();
+    return m.width;
+  }
+
+  // The font size that makes `text` exactly `width` pixels wide.
+  function sizeForWidth(text, width) {
+    return (width / measureCaps(text, 100)) * 100;
+  }
+
+  // Title-screen layout, top to bottom: title lines, dedication, byline,
+  // start button, then the idling character with a TRUCK and a SNAKE choice
+  // button on either side.
+  function layoutTitle() {
+    const narrow = W < 560 && H > W * 1.2;   // phone held upright: three title lines
+    const tall = H > W * 1.15;               // tall screens leave sky above for the moon
+    const short = H < 520;                   // phone held sideways: tighter spacing
+    const sound = soundButtonInfo();
+
+    const build = (capMul, topGapBase) => {
+      // 1. Where the title starts, and how wide it can be.
+      let topGap = topGapBase;
+      if (tall) topGap = W < 560 ? 162 : 190;
+      else if (W < 900 && H > W) topGap = Math.max(76, topGapBase);
+      let maxW = narrow ? W * 0.92 : W * 0.9;
+      // If the first line reaches up beside the sound button, keep clear of it.
+      if (!narrow && topGap < sound.y + sound.r + 8) {
+        maxW = Math.min(maxW, 2 * (sound.x - sound.r - 14) - W);
+      }
+
+      // 2. Big chunky title lines. Each line is capped by size and by width.
+      const defs = narrow ? [
+        { text: 'THE', scheme: 'sun', mul: 0.82, fit: 0.66 },
+        { text: "BEEBE BOYS'", scheme: 'candy', mul: 1.0, fit: 0.92 },
+        { text: 'GAME', scheme: 'mint', mul: 1.3, fit: 0.72 },
+      ] : [
+        { text: 'THE BEEBE', scheme: 'sun', mul: 1.0, fit: 1.0 },
+        { text: "BOYS' GAME", scheme: 'candy', mul: 1.0, fit: 1.0 },
+      ];
+      const cap = (narrow
+        ? Math.min(W * 0.19, H * 0.085)
+        : Math.min(W * 0.16, H * (short ? 0.155 : 0.168))) * capMul;
+      const lines = [];
+      let y = topGap;
+      for (const d of defs) {
+        const size = Math.max(22, Math.min(cap * d.mul, sizeForWidth(d.text, maxW * d.fit)));
+        lines.push({ text: d.text, scheme: d.scheme, size, y: y + size * 0.5 });
+        y += size * 0.9;   // stacked lines overlap a little for a chunky look
+      }
+
+      // 3. Dedication and byline, read together as "For Ollie Beebe, by Uncle Mark".
+      //    The byline uses the same friendly style but is a little smaller.
+      const dedSize = Math.max(22, Math.min(
+        clamp(Math.min(W * 0.092, H * 0.085), 28, 64), sizeForWidth(TITLE_DEDICATION, W * 0.76)));
+      const dedY = y + dedSize * 0.82;
+      const bySize = Math.max(21, Math.min(
+        clamp(dedSize * 0.88, 24, 42), sizeForWidth(TITLE_BYLINE, W * 0.72)));
+      const byY = dedY + dedSize * 0.52 + bySize * 0.40;
+
+      // 4. Giant start button. Narrow portrait screens get a wider capsule so
+      //    the play symbol and "TAP TO START" always fit inside.
+      const btnW = W < 620 ? Math.min(W - 32, 400) : Math.min(W - 60, clamp(W * 0.5, 320, 520));
+      const btnH = clamp(Math.min(H * 0.125, btnW * 0.24), short ? 68 : 78, 106);
+      const btnGap = clamp(H * 0.03, 8, 26);
+      const button = { x: (W - btnW) / 2, y: byY + bySize * 0.58 + btnGap, w: btnW, h: btnH };
+
+      // 5. Park the idling character below the button. The truck is 221 local
+      //    pixels tall (exhaust tips to tire bottoms); the snake is shorter, so
+      //    the same scale keeps it clear too. Reserve 11px below and 10px above,
+      //    so it stays clear of the button's 9px drop shadow.
+      const truckScale = clamp(Math.min(S, (H - (button.y + button.h) - 21) / 221), 0.25, 1.15);
+      const truckX = W * 0.5;
+      const truckY = H - 11 - TRUCK.bottom * truckScale;
+
+      // 6. Two chunky choice buttons, one on each side of the parked character:
+      //    the truck and the snake. The chosen one lights up in gold, and the
+      //    character in the middle swaps to match.
+      const modeR = clamp(46 * truckScale, 25, 44);
+      const modeMinX = 10 + modeR;
+      const modeMaxX = Math.max(modeMinX, W / 2 - 132 * truckScale - modeR - 8);
+      const modeCx = clamp(W * 0.12, modeMinX, modeMaxX);
+      const modeCy = H - 12 - modeR;
+      const modeButtons = {
+        truck: { x: modeCx, y: modeCy, r: modeR, label: 'TRUCK' },
+        snake: { x: W - modeCx, y: modeCy, r: modeR, label: 'SNAKE' },
+      };
+      return { lines, dedSize, dedY, bySize, byY, button, truckScale, truckX, truckY, modeButtons };
+    };
+
+    // On very short screens, tighten the title block until the TRUCK / SNAKE
+    // name tags below it clear the start button.
+    let L = build(1, short ? 16 : 38);
+    for (const [capMul, gap] of [[0.94, short ? 6 : 38], [0.86, 4]]) {
+      const fs = clamp(L.modeButtons.truck.r * 0.66, 13, 23);
+      const limit = L.modeButtons.truck.y - L.modeButtons.truck.r - fs * 1.45 - 2;
+      if (L.button.y + L.button.h <= limit) break;
+      L = build(capMul, gap);
+    }
+    titleLayout = L;
+  }
+
+  // =====================================================================
+  //  PUMPKINS, TITLE, AND TRUCK DRAWING
+  // =====================================================================
+  function drawPumpkin(c, x, y, r, time, opts) {
+    const phase = opts.phase || 0;
+    const scale = opts.scale === undefined ? 1 : opts.scale;
+    const alpha = opts.alpha === undefined ? 1 : opts.alpha;
+    const bob = Math.sin(time * 2.1 + phase) * r * 0.055;
+    const pulse = 0.86 + 0.14 * Math.sin(time * 3.1 + phase);
+    c.save();
+    c.globalAlpha = alpha;
+    // Ground shadow and glow sit outside the squash/stretch transform.
+    c.fillStyle = 'rgba(9,3,24,0.45)';
+    c.beginPath(); c.ellipse(x, y + r * 0.94, r * 0.95, r * 0.25, 0, 0, TAU); c.fill();
+    const glow = c.createRadialGradient(x, y + bob, r * 0.25, x, y + bob, r * 2.45);
+    glow.addColorStop(0, 'rgba(255,196,72,' + (0.4 * pulse * alpha) + ')');
+    glow.addColorStop(0.45, 'rgba(255,130,35,' + (0.18 * pulse * alpha) + ')');
+    glow.addColorStop(1, 'rgba(255,110,30,0)');
+    c.fillStyle = glow; c.beginPath(); c.arc(x, y + bob, r * 2.45, 0, TAU); c.fill();
+
+    c.translate(x, y + bob);
+    c.scale(scale, scale);
+
+    // Back lobes, then inner lobes, then the bright center lobe.
+    const lobes = [
+      [-0.72, 0.0, 0.3, 0.74], [0.72, 0.0, 0.3, 0.74],
+      [-0.52, 0.0, 0.36, 0.9], [0.52, 0.0, 0.36, 0.9],
+      [0, 0, 0.46, 1.0],
+    ];
+    for (let i = 0; i < lobes.length; i++) {
+      const [lx, ly, lw, lh] = lobes[i];
+      const g = c.createRadialGradient(lx * r - lw * r * 0.25, -r * 0.35, r * 0.05, lx * r, 0, lw * r * 1.65);
+      g.addColorStop(0, '#ffd65c'); g.addColorStop(0.45, '#ffa022'); g.addColorStop(0.82, '#ef6512'); g.addColorStop(1, '#b8360b');
+      c.fillStyle = g;
+      c.beginPath(); c.ellipse(lx * r, ly * r, lw * r, lh * r, 0, 0, TAU); c.fill();
+      c.strokeStyle = 'rgba(111,29,7,0.6)'; c.lineWidth = Math.max(1.6, r * 0.05); c.stroke();
+    }
+    // Rib lines
+    c.strokeStyle = 'rgba(150,46,8,0.35)'; c.lineWidth = Math.max(1.4, r * 0.045); c.lineCap = 'round';
+    for (const dx of [-0.34, 0.34]) {
+      c.beginPath(); c.moveTo(dx * r, -r * 0.8); c.quadraticCurveTo(dx * r * 1.26, 0, dx * r, r * 0.82); c.stroke();
+    }
+    c.fillStyle = 'rgba(255,246,190,0.35)';
+    c.beginPath(); c.ellipse(-0.14 * r, -0.55 * r, 0.16 * r, 0.1 * r, -0.5, 0, TAU); c.fill();
+
+    // Stem and curly vine
+    c.strokeStyle = '#1f5a35'; c.lineWidth = Math.max(3, r * 0.11); c.lineCap = 'round'; c.lineJoin = 'round';
+    c.beginPath(); c.moveTo(-r * 0.34, -r * 0.86); c.quadraticCurveTo(-r * 0.5, -r * 1.08, -r * 0.26, -r * 1.12); c.stroke();
+    const stemFill = c.createLinearGradient(-r * 0.1, -r * 1.3, r * 0.15, -r * 0.86);
+    stemFill.addColorStop(0, '#9ee65c'); stemFill.addColorStop(1, '#359146');
+    c.fillStyle = stemFill; c.strokeStyle = '#194a2e'; c.lineWidth = Math.max(2.2, r * 0.07);
+    c.beginPath(); c.moveTo(-r * 0.13, -r * 0.88); c.quadraticCurveTo(-r * 0.12, -r * 1.25, r * 0.06, -r * 1.3);
+    c.quadraticCurveTo(r * 0.24, -r * 1.22, r * 0.17, -r * 0.88); c.closePath(); c.fill(); c.stroke();
+    c.strokeStyle = '#6fce52'; c.lineWidth = Math.max(2, r * 0.07);
+    c.beginPath(); c.moveTo(r * 0.16, -r * 0.95); c.bezierCurveTo(r * 0.48, -r * 1.12, r * 0.56, -r * 0.88, r * 0.34, -r * 0.9); c.stroke();
+
+    // Glowing jack-o'-lantern face
+    c.save();
+    c.shadowColor = 'rgba(255,214,80,0.95)'; c.shadowBlur = r * 0.28;
+    c.fillStyle = '#fff27a'; c.strokeStyle = '#ffd447';
+    // triangle eyes
+    for (const s of [-1, 1]) {
+      c.beginPath(); c.moveTo(s * r * 0.36, -r * 0.3); c.lineTo(s * r * 0.17, -r * 0.06); c.lineTo(s * r * 0.54, -r * 0.09); c.closePath(); c.fill();
+    }
+    // little triangle nose
+    c.beginPath(); c.moveTo(0, -r * 0.03); c.lineTo(-r * 0.08, r * 0.13); c.lineTo(r * 0.08, r * 0.13); c.closePath(); c.fill();
+    // zig-zag grin
+    c.lineWidth = Math.max(3.4, r * 0.125); c.lineJoin = 'round'; c.lineCap = 'round';
+    c.beginPath();
+    c.moveTo(-r * 0.55, r * 0.26); c.lineTo(-r * 0.37, r * 0.43); c.lineTo(-r * 0.21, r * 0.28);
+    c.lineTo(0, r * 0.48); c.lineTo(r * 0.21, r * 0.28); c.lineTo(r * 0.37, r * 0.43); c.lineTo(r * 0.55, r * 0.26);
+    c.stroke();
+    c.restore();
+    c.restore();
+  }
+
+  // A small pumpkin face for the HUD counter.
+  function drawMiniPumpkin(c, x, y, size, bump) {
+    c.save(); c.translate(x, y); c.scale(1 + bump * 0.35, 1 + bump * 0.35);
+    const r = size * 0.46;
+    c.fillStyle = '#b7350b';
+    for (const dx of [-0.62, 0.62]) { c.beginPath(); c.ellipse(dx * r, 0, r * 0.46, r * 0.86, 0, 0, TAU); c.fill(); }
+    const g = c.createRadialGradient(-r * 0.35, -r * 0.45, r * 0.1, 0, 0, r * 1.1);
+    g.addColorStop(0, '#ffe171'); g.addColorStop(0.5, '#ffa123'); g.addColorStop(1, '#e75a10');
+    c.fillStyle = g; c.strokeStyle = '#6f1d07'; c.lineWidth = Math.max(1.8, size * 0.055);
+    c.beginPath(); c.ellipse(0, 0, r * 0.85, r * 0.9, 0, 0, TAU); c.fill(); c.stroke();
+    c.strokeStyle = '#357f3d'; c.lineWidth = Math.max(2.5, size * 0.11); c.lineCap = 'round';
+    c.beginPath(); c.moveTo(-r * 0.05, -r * 0.84); c.quadraticCurveTo(0, -r * 1.2, r * 0.24, -r * 1.14); c.stroke();
+    c.fillStyle = '#fff27a';
+    for (const s of [-1, 1]) { c.beginPath(); c.moveTo(s * r * 0.36, -r * 0.26); c.lineTo(s * r * 0.15, -r * 0.02); c.lineTo(s * r * 0.52, -r * 0.04); c.closePath(); c.fill(); }
+    c.strokeStyle = '#fff27a'; c.lineWidth = Math.max(2.2, size * 0.085); c.lineJoin = 'round'; c.lineCap = 'round';
+    c.beginPath(); c.moveTo(-r * 0.44, r * 0.28); c.lineTo(-r * 0.22, r * 0.46); c.lineTo(0, r * 0.3); c.lineTo(r * 0.22, r * 0.46); c.lineTo(r * 0.44, r * 0.28); c.stroke();
+    c.restore();
+  }
+
+  // Tier 5 and Turbo: a glowing rainbow aura and a spinning ring of rainbow arcs.
+  // Drawn in the current transform, centred on (cx, cy), with size scale k.
+  function drawAura(c, cx, cy, k, time) {
+    c.save();
+    c.translate(cx, cy);
+    c.scale(k, k);
+    c.lineCap = 'round';
+    const beat = 0.5 + 0.5 * Math.sin(time * 5.2);
+    const glow = c.createRadialGradient(0, -4, 20, 0, -4, 180);
+    glow.addColorStop(0, 'rgba(255,244,180,' + (0.34 + beat * 0.12) + ')');
+    glow.addColorStop(0.55, 'rgba(255,150,220,0.15)');
+    glow.addColorStop(1, 'rgba(120,180,255,0)');
+    c.fillStyle = glow; c.beginPath(); c.ellipse(0, -4, 185, 135, 0, 0, TAU); c.fill();
+    const spin = time * 1.5;
+    for (let i = 0; i < 6; i++) {
+      const a0 = spin + i * TAU / 6;
+      const hue = (i * 60 + time * 70) % 360;
+      c.strokeStyle = 'hsla(' + hue + ',100%,66%,' + (0.5 + 0.28 * Math.sin(time * 6 + i * 1.3)) + ')';
+      c.lineWidth = 10;
+      c.beginPath(); c.arc(0, 0, 150 + Math.sin(time * 4.4 + i) * 7, a0, a0 + TAU / 9); c.stroke();
+    }
+    c.restore();
+  }
+
+  // Draw the whole skeleton-snake monster truck. Local units are scaled by s.
+  function drawTruck(c, x, y, s, facing, time, opts) {
+    opts = opts || {};
+    const spin = opts.spin || 0;
+    const bounce = opts.bounce || 0;       // body lift in local pixels
+    const popTilt = opts.tilt || 0;
+    const tireSquash = opts.tireSquash || 0;
+    const moving = opts.moving || 0;        // 0..1
+    const speed = opts.speed || 0;
+    const tier = opts.tier || 0;            // 0 stock … 5 legend
+
+    c.save();
+    c.translate(x, y);
+    c.rotate(popTilt);
+    c.scale(facing * s, s);
+
+    // Legend truck and Turbo: a spinning rainbow aura behind everything.
+    if (tier >= 5 || opts.turbo) drawAura(c, 0, -26, 1, time);
+
+    // Ground shadow.
+    c.fillStyle = 'rgba(7,2,20,0.45)';
+    c.beginPath(); c.ellipse(0, TRUCK.bottom - 2, 122, 17, 0, 0, TAU); c.fill();
+
+    // ---- Far-side tires (darker, slightly offset for depth) ----
+    function tire(cx, cy, R, rotation, squash, far) {
+      c.save();
+      // Squash happens around the bottom contact point.
+      c.translate(cx, cy + R);
+      c.scale(1, 1 - squash);
+      c.translate(0, -R);
+      c.rotate(rotation);
+      // Chunky tread lugs
+      c.fillStyle = far ? '#1b1333' : '#2c2248';
+      c.strokeStyle = '#09050f'; c.lineWidth = 4; c.lineJoin = 'round';
+      for (let i = 0; i < 12; i++) {
+        c.save(); c.rotate(i * TAU / 12);
+        fillRoundRect(c, -10.5, -R - 4.5, 21, 19, 5, c.fillStyle, c.strokeStyle, 4);
+        c.restore();
+      }
+      // Tire body
+      c.beginPath(); c.arc(0, 0, R, 0, TAU);
+      c.fillStyle = far ? '#171026' : '#1d1530'; c.fill();
+      c.strokeStyle = '#09050f'; c.lineWidth = 5; c.stroke();
+      c.beginPath(); c.arc(0, 0, R - 7, 0, TAU);
+      c.fillStyle = far ? '#211834' : '#30254c'; c.fill();
+      // Sidewall ring
+      c.strokeStyle = far ? '#2a2042' : '#4b3a78'; c.lineWidth = 3.5;
+      c.beginPath(); c.arc(0, 0, R * 0.66, 0, TAU); c.stroke();
+      // Bright rim with holes, so you can see the wheel spinning.
+      const rg = c.createRadialGradient(-R * 0.15, -R * 0.2, 2, 0, 0, R * 0.54);
+      if (tier >= 5 && !far) {
+        // Legend truck: rainbow rims.
+        rg.addColorStop(0, '#fff9b0'); rg.addColorStop(0.3, '#ff9f1c'); rg.addColorStop(0.58, '#ff4f9e'); rg.addColorStop(0.82, '#5b7cff'); rg.addColorStop(1, '#3a1c8a');
+      } else {
+        rg.addColorStop(0, far ? '#a83a87' : '#ff7ec4'); rg.addColorStop(0.55, far ? '#7c266a' : '#e83a98'); rg.addColorStop(1, far ? '#4e1750' : '#9b1c6b');
+      }
+      c.fillStyle = rg; c.strokeStyle = '#250b38'; c.lineWidth = 4.5;
+      c.beginPath(); c.arc(0, 0, R * 0.54, 0, TAU); c.fill(); c.stroke();
+      c.fillStyle = '#341041';
+      for (let i = 0; i < 5; i++) {
+        const a = i * TAU / 5 + 0.25;
+        c.beginPath(); c.arc(Math.cos(a) * R * 0.33, Math.sin(a) * R * 0.33, R * 0.095, 0, TAU); c.fill();
+      }
+      c.fillStyle = far ? '#d6a93a' : '#ffd447'; c.strokeStyle = '#4b220d'; c.lineWidth = 4;
+      c.beginPath(); c.arc(0, 0, R * 0.19, 0, TAU); c.fill(); c.stroke();
+      c.fillStyle = '#7a3a12'; c.beginPath(); c.arc(0, 0, R * 0.055, 0, TAU); c.fill();
+      // Little tread highlight on top
+      c.strokeStyle = 'rgba(255,255,255,0.1)'; c.lineWidth = 3; c.lineCap = 'round';
+      c.beginPath(); c.arc(0, 0, R - 11, -2.5, -1.25); c.stroke();
+      c.restore();
+    }
+    tire(TRUCK.wheelX + 10, TRUCK.wheelY - 7, TRUCK.wheelR * 0.94, spin, tireSquash * 0.7, true);
+    tire(-TRUCK.wheelX + 10, TRUCK.wheelY - 7, TRUCK.wheelR * 0.94, spin, tireSquash * 0.7, true);
+
+    // ---- Axles and suspension coils ----
+    c.lineCap = 'round';
+    c.strokeStyle = '#0e0722'; c.lineWidth = 15;
+    c.beginPath(); c.moveTo(-TRUCK.wheelX, TRUCK.wheelY); c.lineTo(TRUCK.wheelX, TRUCK.wheelY); c.stroke();
+    c.strokeStyle = '#3c2a68'; c.lineWidth = 7;
+    c.beginPath(); c.moveTo(-TRUCK.wheelX, TRUCK.wheelY); c.lineTo(TRUCK.wheelX, TRUCK.wheelY); c.stroke();
+    // Yellow coil springs peeking out under the body
+    for (const sx of [-44, 44]) {
+      c.strokeStyle = '#1a0b2e'; c.lineWidth = 10; c.lineJoin = 'round';
+      c.beginPath();
+      for (let i = 0; i <= 6; i++) { const yy = 30 - i * 8; const xx = sx + (i % 2 ? -9 : 9); if (i === 0) c.moveTo(xx, yy); else c.lineTo(xx, yy); }
+      c.stroke();
+      c.strokeStyle = '#ffd23f'; c.lineWidth = 5;
+      c.beginPath();
+      for (let i = 0; i <= 6; i++) { const yy = 30 - i * 8; const xx = sx + (i % 2 ? -9 : 9); if (i === 0) c.moveTo(xx, yy); else c.lineTo(xx, yy); }
+      c.stroke();
+    }
+
+    // ---- Near-side tires ----
+    tire(-TRUCK.wheelX, TRUCK.wheelY, TRUCK.wheelR, spin, tireSquash, false);
+    tire(TRUCK.wheelX, TRUCK.wheelY, TRUCK.wheelR, spin, tireSquash, false);
+
+    // ================= BODY (moves up and down with bounce) =================
+    c.save();
+    c.translate(0, -bounce);
+
+    // Exhaust stacks behind the cab.
+    function stack(sx) {
+      const g = c.createLinearGradient(sx - 6, 0, sx + 6, 0);
+      g.addColorStop(0, '#eef0ff'); g.addColorStop(0.5, '#9aa5d8'); g.addColorStop(1, '#4d568c');
+      fillRoundRect(c, sx - 6, -124, 12, 80, 5, g, '#161033', 4.5);
+      fillRoundRect(c, sx - 9, -129, 18, 12, 5, '#ffd23f', '#161033', 4);
+      c.fillStyle = 'rgba(23,13,48,0.65)'; c.beginPath(); c.ellipse(sx, -129, 6, 2.5, 0, 0, TAU); c.fill();
+    }
+    stack(-66); stack(-55);
+
+    // ---- Upgrade 3: a rear rocket booster bolted to the tailgate ----
+    if (tier >= 3) {
+      const flick = 0.5 + 0.5 * Math.sin(time * 43);
+      const flick2 = 0.5 + 0.5 * Math.sin(time * 29 + 1.3);
+      const plume = 30 + flick * 18 + flick2 * 8;
+      const plumeG = c.createLinearGradient(-170 - plume, 0, -168, 0);
+      plumeG.addColorStop(0, 'rgba(255,90,40,0)');
+      plumeG.addColorStop(0.45, 'rgba(255,130,40,0.78)');
+      plumeG.addColorStop(1, 'rgba(255,240,130,0.95)');
+      c.fillStyle = plumeG;
+      c.beginPath(); c.moveTo(-167, -58);
+      c.quadraticCurveTo(-167 - plume * 0.55, -68 - flick * 5, -167 - plume, -54 + flick2 * 4);
+      c.quadraticCurveTo(-167 - plume * 0.5, -42 + flick * 5, -167, -45);
+      c.closePath(); c.fill();
+      // Little inner flame.
+      c.fillStyle = 'rgba(255,250,190,0.9)';
+      c.beginPath(); c.moveTo(-167, -56);
+      c.quadraticCurveTo(-167 - plume * 0.4, -56, -167 - plume * 0.62, -53 + flick * 2);
+      c.quadraticCurveTo(-167 - plume * 0.4, -49, -167, -48); c.closePath(); c.fill();
+      // Rocket body, ring, nozzle and tail fin.
+      const rk = c.createLinearGradient(0, -71, 0, -37);
+      rk.addColorStop(0, '#ffb3c2'); rk.addColorStop(0.38, '#e8334f'); rk.addColorStop(1, '#8a1330');
+      fillRoundRect(c, -160, -70, 44, 32, 14, rk, '#0a1236', 5.5);
+      fillRoundRect(c, -132, -71, 10, 34, 5, '#ffe14d', '#0a1236', 4.5);
+      fillRoundRect(c, -170, -65, 14, 22, 5, '#9aa5d8', '#0a1236', 4.5);
+      c.fillStyle = '#16092e'; c.beginPath(); c.ellipse(-168, -54, 3.6, 8.4, 0, 0, TAU); c.fill();
+      c.fillStyle = '#ffd23f'; c.strokeStyle = '#0a1236'; c.lineWidth = 4.5; c.lineJoin = 'round';
+      c.beginPath(); c.moveTo(-152, -69); c.lineTo(-160, -88); c.lineTo(-134, -70); c.closePath(); c.fill(); c.stroke();
+      fillRoundRect(c, -150, -66, 22, 5, 2.5, 'rgba(255,255,255,0.4)', null, 0);
+    }
+
+    // Main silhouette: pickup bed, tall cab, short hood.
+    const bodyGrad = c.createLinearGradient(0, -112, 0, 20);
+    if (tier >= 4) {
+      // Upgrade 4: solid gold bodywork.
+      bodyGrad.addColorStop(0, '#fff9c9'); bodyGrad.addColorStop(0.3, '#ffd84a'); bodyGrad.addColorStop(0.72, '#f59a1c'); bodyGrad.addColorStop(1, '#b0590d');
+    } else {
+      bodyGrad.addColorStop(0, '#7dffe4'); bodyGrad.addColorStop(0.3, '#2ee0c3'); bodyGrad.addColorStop(0.72, '#0fb2b4'); bodyGrad.addColorStop(1, '#0a7896');
+    }
+    c.beginPath();
+    c.moveTo(-111, 16);
+    c.lineTo(-116, 8); c.lineTo(-116, -42); c.quadraticCurveTo(-116, -55, -102, -55);
+    c.lineTo(-60, -55); c.lineTo(-57, -96); c.quadraticCurveTo(-55, -109, -40, -109);
+    c.lineTo(19, -109); c.quadraticCurveTo(33, -109, 40, -96);
+    c.lineTo(64, -46); c.quadraticCurveTo(70, -42, 84, -40);
+    c.lineTo(110, -32); c.quadraticCurveTo(127, -28, 128, -10);
+    c.lineTo(125, 8); c.quadraticCurveTo(123, 16, 111, 16);
+    c.closePath();
+    c.fillStyle = bodyGrad; c.fill();
+    c.strokeStyle = '#0a1236'; c.lineWidth = 6; c.lineJoin = 'round'; c.stroke();
+
+    // Glossy highlight along roof, windshield edge and hood.
+    c.strokeStyle = 'rgba(225,255,250,0.62)'; c.lineWidth = 4.5; c.lineCap = 'round';
+    c.beginPath(); c.moveTo(-40, -102); c.lineTo(16, -102); c.quadraticCurveTo(25, -101, 30, -92); c.lineTo(47, -55); c.stroke();
+    c.beginPath(); c.moveTo(78, -35); c.lineTo(106, -27); c.quadraticCurveTo(118, -24, 120, -12); c.stroke();
+
+    // Hot pink lower stripe with a flame-like zig-zag in the bed.
+    c.save();
+    // Clip to the body silhouette by reusing the same path.
+    c.beginPath();
+    c.moveTo(-111, 16); c.lineTo(-116, 8); c.lineTo(-116, -42); c.quadraticCurveTo(-116, -55, -102, -55);
+    c.lineTo(-60, -55); c.lineTo(-57, -96); c.quadraticCurveTo(-55, -109, -40, -109);
+    c.lineTo(19, -109); c.quadraticCurveTo(33, -109, 40, -96); c.lineTo(64, -46);
+    c.quadraticCurveTo(70, -42, 84, -40); c.lineTo(110, -32); c.quadraticCurveTo(127, -28, 128, -10);
+    c.lineTo(125, 8); c.quadraticCurveTo(123, 16, 111, 16); c.closePath(); c.clip();
+    if (tier >= 5) {
+      // Upgrade 5: rainbow bodywork bands instead of the pink stripe.
+      const rainbow = ['#ff4d6d', '#ff9a1f', '#ffe14d', '#58e66f', '#3fc6ff', '#a97bff'];
+      for (let i = 0; i < rainbow.length; i++) {
+        const y1 = -6 + i * 4.5, y2 = y1 + 4.9;
+        c.fillStyle = rainbow[i];
+        c.beginPath(); c.moveTo(-118, y1); c.lineTo(132, y1 - 9); c.lineTo(132, y2 - 9); c.lineTo(-118, y2); c.closePath(); c.fill();
+      }
+      c.strokeStyle = 'rgba(255,255,255,0.8)'; c.lineWidth = 3.5; c.lineJoin = 'round'; c.lineCap = 'round';
+      c.beginPath(); c.moveTo(-112, -9); c.lineTo(-88, -9); c.lineTo(-80, -17); c.lineTo(-68, -9); c.lineTo(40, -13); c.stroke();
+    } else {
+      c.fillStyle = '#ff4f9e';
+      c.beginPath(); c.moveTo(-118, 3); c.lineTo(130, -6); c.lineTo(130, 22); c.lineTo(-118, 22); c.closePath(); c.fill();
+      c.strokeStyle = '#ffd23f'; c.lineWidth = 5; c.lineJoin = 'round'; c.lineCap = 'round';
+      c.beginPath(); c.moveTo(-112, -4); c.lineTo(-88, -4); c.lineTo(-80, -14); c.lineTo(-68, -4); c.lineTo(40, -8); c.stroke();
+    }
+    // Upgrade 1: hot painted flames licking back along the hood and bed.
+    if (tier >= 1) {
+      const flameOuter = tier >= 5 ? '#ff4d6d' : '#ff8a1f';
+      c.save();
+      c.translate(0, -7);
+      // Big flame on the hood.
+      c.fillStyle = flameOuter;
+      c.beginPath();
+      c.moveTo(128, 0);
+      c.bezierCurveTo(118, -15, 104, -13, 106, -27);
+      c.bezierCurveTo(92, -20, 90, -15, 86, -11);
+      c.bezierCurveTo(82, -18, 74, -18, 72, -25);
+      c.bezierCurveTo(66, -17, 66, -10, 66, -8);
+      c.bezierCurveTo(58, -11, 54, -8, 50, -5);
+      c.lineTo(50, 0);
+      c.closePath(); c.fill();
+      c.fillStyle = '#ffe14d';
+      c.beginPath();
+      c.moveTo(124, 0);
+      c.bezierCurveTo(114, -9, 104, -8, 104, -17);
+      c.bezierCurveTo(94, -12, 92, -8, 88, -5);
+      c.bezierCurveTo(80, -9, 74, -7, 68, -4);
+      c.lineTo(68, 0);
+      c.closePath(); c.fill();
+      // Smaller flame on the bed side.
+      c.fillStyle = flameOuter;
+      c.beginPath();
+      c.moveTo(-62, 0);
+      c.bezierCurveTo(-68, -16, -80, -14, -80, -34);
+      c.bezierCurveTo(-90, -24, -92, -14, -94, -8);
+      c.bezierCurveTo(-102, -16, -108, -14, -114, -4);
+      c.lineTo(-114, 0);
+      c.closePath(); c.fill();
+      c.fillStyle = '#ffe14d';
+      c.beginPath();
+      c.moveTo(-70, 0);
+      c.bezierCurveTo(-76, -9, -84, -9, -86, -20);
+      c.bezierCurveTo(-92, -13, -94, -8, -96, -3);
+      c.lineTo(-96, 0);
+      c.closePath(); c.fill();
+      c.restore();
+    }
+    c.restore();
+
+    // Door panel.
+    fillRoundRect(c, -36, -94, 62, 62, 12, tier >= 4 ? 'rgba(150,72,10,0.4)' : 'rgba(7,88,112,0.42)', tier >= 4 ? '#7a3c0a' : '#08556d', 4.5);
+    // Lightning bolt door decal.
+    drawsBolt(c, 0, -63, 18, 0, '#ffe14d', '#5a2508');
+    // Door handle.
+    fillRoundRect(c, 12, -77, 16, 6, 3, '#ffd23f', '#0a1236', 2.5);
+
+    // Rear taillight and front headlight.
+    fillRoundRect(c, -123, -36, 11, 22, 5, '#ff4f8f', '#350c30', 3.5);
+    const hl = c.createRadialGradient(119, -19, 1, 119, -19, 15);
+    hl.addColorStop(0, '#fffbd0'); hl.addColorStop(0.6, '#ffe14d'); hl.addColorStop(1, 'rgba(255,220,80,0)');
+    c.fillStyle = hl; c.beginPath(); c.arc(119, -19, 15, 0, TAU); c.fill();
+    c.fillStyle = '#fff7b0'; c.strokeStyle = '#0a1236'; c.lineWidth = 3.5;
+    c.beginPath(); c.arc(118, -19, 8, 0, TAU); c.fill(); c.stroke();
+
+    // Bumpers: bright yellow blocks.
+    fillRoundRect(c, 104, -8, 30, 27, 9, '#ffd23f', '#0a1236', 5);
+    fillRoundRect(c, -136, -4, 26, 25, 9, '#ffd23f', '#0a1236', 5);
+    fillRoundRect(c, 111, -1, 10, 6, 3, '#fff3a6', null, 0);
+
+    if (tier >= 1) {
+      // Upgrade 1: a chunky hood scoop poking up through the hood.
+      const scoopG = c.createLinearGradient(0, -63, 0, -36);
+      if (tier >= 4) { scoopG.addColorStop(0, '#fff3a6'); scoopG.addColorStop(0.5, '#ffc93a'); scoopG.addColorStop(1, '#b8620e'); }
+      else { scoopG.addColorStop(0, '#9cffec'); scoopG.addColorStop(0.5, '#2ee0c3'); scoopG.addColorStop(1, '#0a7896'); }
+      c.beginPath();
+      c.moveTo(68, -37); c.lineTo(75, -60); c.quadraticCurveTo(78, -65, 85, -64);
+      c.lineTo(104, -57); c.quadraticCurveTo(110, -54, 110, -46); c.lineTo(110, -33);
+      c.closePath();
+      c.fillStyle = scoopG; c.strokeStyle = '#0a1236'; c.lineWidth = 5.5; c.lineJoin = 'round'; c.fill(); c.stroke();
+      // Dark air intake at the front of the scoop.
+      c.fillStyle = '#170a30';
+      c.beginPath(); c.moveTo(100, -57); c.lineTo(108, -52); c.lineTo(107, -38); c.lineTo(100, -41); c.closePath(); c.fill();
+      c.strokeStyle = '#0a1236'; c.lineWidth = 3.5; c.stroke();
+      // Glossy highlight along the top.
+      c.strokeStyle = 'rgba(255,255,255,0.55)'; c.lineWidth = 3; c.lineCap = 'round';
+      c.beginPath(); c.moveTo(79, -60); c.quadraticCurveTo(80, -62.5, 86, -61.5); c.lineTo(96, -58.5); c.stroke();
+    }
+
+    if (tier >= 2) {
+      // Upgrade 2: a toothy steel bull bar bolted to the nose.
+      c.save();
+      c.lineCap = 'round'; c.lineJoin = 'round';
+      // Arms that hold the rail.
+      c.strokeStyle = '#0a1236'; c.lineWidth = 13;
+      c.beginPath(); c.moveTo(112, -17); c.lineTo(142, -25); c.moveTo(116, 8); c.lineTo(143, 7); c.stroke();
+      c.strokeStyle = '#cfd8ff'; c.lineWidth = 6.5;
+      c.beginPath(); c.moveTo(112, -17); c.lineTo(142, -25); c.moveTo(116, 8); c.lineTo(143, 7); c.stroke();
+      // Curved steel rail.
+      c.strokeStyle = '#0a1236'; c.lineWidth = 20;
+      c.beginPath(); c.moveTo(140, -52); c.quadraticCurveTo(158, -22, 142, 24); c.stroke();
+      c.strokeStyle = '#e6ecff'; c.lineWidth = 12;
+      c.beginPath(); c.moveTo(140, -52); c.quadraticCurveTo(158, -22, 142, 24); c.stroke();
+      c.strokeStyle = 'rgba(255,255,255,0.75)'; c.lineWidth = 3.5;
+      c.beginPath(); c.moveTo(141, -44); c.quadraticCurveTo(153, -22, 142, 12); c.stroke();
+      // Teeth along the rail.
+      c.fillStyle = '#fff8dc'; c.strokeStyle = '#0a1236'; c.lineWidth = 3.2;
+      for (let i = 0; i < 4; i++) {
+        const ty = -36 + i * 15;
+        c.beginPath(); c.moveTo(152, ty - 5.5); c.lineTo(170, ty); c.lineTo(152, ty + 5.5); c.closePath(); c.fill(); c.stroke();
+      }
+      c.restore();
+    }
+
+    if (tier >= 4) {
+      // Upgrade 4: a gleaming gold crown instead of the roof light bar.
+      const cgl = c.createRadialGradient(0, -124, 4, 0, -124, 48);
+      cgl.addColorStop(0, 'rgba(255,228,110,0.5)'); cgl.addColorStop(1, 'rgba(255,228,110,0)');
+      c.fillStyle = cgl; c.beginPath(); c.arc(0, -124, 48, 0, TAU); c.fill();
+      c.beginPath();
+      c.moveTo(-31, -108); c.lineTo(-36, -137); c.lineTo(-18, -123); c.lineTo(0, -147);
+      c.lineTo(18, -123); c.lineTo(36, -137); c.lineTo(31, -108); c.closePath();
+      const cg = c.createLinearGradient(0, -147, 0, -108);
+      cg.addColorStop(0, '#fffbd0'); cg.addColorStop(0.45, '#ffd23f'); cg.addColorStop(1, '#e07f12');
+      c.fillStyle = cg; c.strokeStyle = '#0a1236'; c.lineWidth = 5.5; c.lineJoin = 'round'; c.fill(); c.stroke();
+      // Band along the base.
+      fillRoundRect(c, -31, -117, 62, 10, 4, '#ffb02e', '#0a1236', 4);
+      // Jewels on the band and the points.
+      c.strokeStyle = '#4a1e12'; c.lineWidth = 2.2;
+      c.fillStyle = '#ff5fa2'; c.beginPath(); c.arc(0, -117, 4.6, 0, TAU); c.fill(); c.stroke();
+      c.fillStyle = '#62f2ff'; for (const jx of [-19, 19]) { c.beginPath(); c.arc(jx, -112, 3.4, 0, TAU); c.fill(); c.stroke(); }
+      c.fillStyle = '#fff7c0';
+      for (const [tx, ty] of [[-36, -137], [0, -147], [36, -137]]) { c.beginPath(); c.arc(tx, ty, 4.2, 0, TAU); c.fill(); c.stroke(); }
+    } else {
+      // Roof light bar: three little glowing lights.
+      fillRoundRect(c, -38, -121, 68, 13, 6, '#251346', '#0a1236', 4.5);
+      const barLights = [['#ffe14d', -23], ['#ff6fb5', -3], ['#70f8ff', 17]];
+      for (const [col, lx] of barLights) {
+        const lg = c.createRadialGradient(lx, -122, 1, lx, -122, 19);
+        lg.addColorStop(0, col); lg.addColorStop(0.36, col); lg.addColorStop(1, 'rgba(255,255,255,0)');
+        c.globalAlpha = 0.5; c.fillStyle = lg; c.beginPath(); c.arc(lx, -122, 19, 0, TAU); c.fill(); c.globalAlpha = 1;
+        c.fillStyle = col; c.strokeStyle = '#0a1236'; c.lineWidth = 3;
+        c.beginPath(); c.arc(lx, -121, 7, 0, TAU); c.fill(); c.stroke();
+      }
+    }
+
+    // ---- Cab window with our skeleton snake driver ----
+    // A trapezoid above the belt line: tall at the back, slanting down toward the hood.
+    function cabinOpening() {
+      c.beginPath();
+      c.moveTo(-36, -53); c.lineTo(-36, -89); c.quadraticCurveTo(-36, -100, -25, -100);
+      c.lineTo(15, -100); c.quadraticCurveTo(26, -100, 31, -90);
+      c.lineTo(48, -53); c.closePath();
+    }
+    cabinOpening(); c.fillStyle = '#211144'; c.fill();
+
+    // Everything in here is clipped to the window opening.
+    c.save();
+    cabinOpening(); c.clip();
+    // Soft purple seat back.
+    fillRoundRect(c, -42, -92, 16, 48, 6, '#8a2d8f', '#34134d', 3.5);
+    // Skeleton snake body: a bone-white ribbed curve curled on the seat.
+    c.lineCap = 'round'; c.lineJoin = 'round';
+    const bodyBob = Math.sin(time * 3 + 0.4) * 1.4;
+    c.strokeStyle = '#2b143f'; c.lineWidth = 17;
+    c.beginPath(); c.moveTo(-25, -56); c.bezierCurveTo(-23, -71, -8, -74, -4, -58 + bodyBob * 0.5);
+    c.bezierCurveTo(-1, -46, 14, -48, 14, -60 + bodyBob * 0.5); c.stroke();
+    c.strokeStyle = '#fff3d6'; c.lineWidth = 10;
+    c.beginPath(); c.moveTo(-25, -56); c.bezierCurveTo(-23, -71, -8, -74, -4, -58 + bodyBob * 0.5);
+    c.bezierCurveTo(-1, -46, 14, -48, 14, -60 + bodyBob * 0.5); c.stroke();
+    // Rib notches
+    c.strokeStyle = '#6f5c9e'; c.lineWidth = 2.6;
+    for (let i = 0; i < 6; i++) {
+      const rx = -21 + i * 6.3, ry = -65.5 + Math.sin(i * 1.25) * 4.2 + (i > 3 ? 1 : 0) + bodyBob * 0.25;
+      c.beginPath(); c.moveTo(rx, ry - 5); c.lineTo(rx + 2, ry + 5); c.stroke();
+    }
+    // Tiny rib arcs on the right of the body.
+    c.strokeStyle = '#fff3d6'; c.lineWidth = 3.4;
+    for (let i = 0; i < 3; i++) {
+      const rx = -11 + i * 7, ry = -67 + i * 1.5 + bodyBob * 0.5;
+      c.beginPath(); c.arc(rx, ry, 8.5, -0.9, 1.0); c.stroke();
+    }
+
+    // Skull head, turned toward the road (to the right).
+    const headBob = Math.sin(time * 2.4) * (0.6 + moving * 1.6 + (opts.title ? 1.3 : 0));
+    const headRock = Math.sin(time * 1.3) * 0.05 * (1 - moving * 0.5);
+    const jawOpen = 2.4 + moving * 2.4 + (opts.title ? 1.6 + Math.sin(time * 3.1) * 1.2 : 0);
+    c.save();
+    c.translate(7 + Math.sin(time * 1.1) * 0.8, -78 + headBob);
+    c.rotate(headRock + moving * 0.08);
+    // Cranium
+    const sg = c.createRadialGradient(-4, -7, 2, 0, 0, 24);
+    sg.addColorStop(0, '#ffffff'); sg.addColorStop(0.6, '#fff2d0'); sg.addColorStop(1, '#e4c998');
+    c.fillStyle = sg; c.strokeStyle = '#2a133d'; c.lineWidth = 4.2; c.lineJoin = 'round';
+    c.beginPath();
+    c.moveTo(-16, 3); c.bezierCurveTo(-25, -9, -15, -24, 2, -23);
+    c.bezierCurveTo(16, -22, 24, -10, 22, 2); c.bezierCurveTo(20, 9, 14, 11, 8, 11);
+    c.lineTo(-8, 13); c.bezierCurveTo(-13, 13, -15, 8, -16, 3); c.closePath(); c.fill(); c.stroke();
+    // Jaw (separate piece so the grin can open and close)
+    c.save(); c.translate(2, 13); c.rotate(jawOpen * 0.035);
+    c.fillStyle = '#fff2d0';
+    fillRoundRect(c, -8, -2, 26, 11, 5, '#fff2d0', '#2a133d', 4);
+    c.strokeStyle = '#2a133d'; c.lineWidth = 2;
+    for (const tx of [1, 6, 11]) { c.beginPath(); c.moveTo(tx, -1); c.lineTo(tx, 6); c.stroke(); }
+    c.restore();
+    // Smile gap and cheeky teeth
+    c.strokeStyle = '#2a133d'; c.lineWidth = 3.2; c.lineCap = 'round';
+    c.beginPath(); c.moveTo(-6, 9); c.quadraticCurveTo(6, 13, 19, 7); c.stroke();
+    // Eye sockets with bright playful pupils
+    for (const [ex, ey, er] of [[2, -7, 6.3], [14, -8, 5.6]]) {
+      c.fillStyle = '#2a133d'; c.beginPath(); c.ellipse(ex, ey, er, er * 1.1, -0.1, 0, TAU); c.fill();
+      c.fillStyle = '#fff'; c.beginPath(); c.arc(ex + 1.6, ey - 1.4, 1.8, 0, TAU); c.fill();
+    }
+    // Little nose hole
+    c.fillStyle = '#2a133d'; c.beginPath(); c.moveTo(12, 0); c.lineTo(9, 4.6); c.lineTo(15, 4.6); c.closePath(); c.fill();
+    // A tiny purple flame tuft on top, like a snake's crest
+    c.fillStyle = '#ff6fb5'; c.strokeStyle = '#2a133d'; c.lineWidth = 2.5; c.lineJoin = 'round';
+    c.beginPath(); c.moveTo(-7, -21); c.quadraticCurveTo(-11, -31, -2, -28); c.quadraticCurveTo(2, -36, 6, -26); c.quadraticCurveTo(10, -28, 9, -21); c.closePath(); c.fill(); c.stroke();
+    c.restore();
+
+    // Arm bone reaching for the steering wheel.
+    c.strokeStyle = '#2a133d'; c.lineWidth = 9; c.lineCap = 'round';
+    c.beginPath(); c.moveTo(-8, -55); c.quadraticCurveTo(14, -35, 36, -57); c.stroke();
+    c.strokeStyle = '#fff3d6'; c.lineWidth = 4.6;
+    c.beginPath(); c.moveTo(-8, -55); c.quadraticCurveTo(14, -35, 36, -57); c.stroke();
+    // Steering wheel
+    c.strokeStyle = '#ffd23f'; c.lineWidth = 6; c.lineCap = 'round';
+    c.beginPath(); c.arc(40, -58, 12, -2.5, 0.75); c.stroke();
+    c.strokeStyle = '#1b0d36'; c.lineWidth = 3; c.beginPath(); c.arc(40, -58, 12, -2.7, 0.95); c.stroke();
+    c.fillStyle = '#fff3d6'; c.beginPath(); c.arc(36, -58, 5.5, 0, TAU); c.fill();
+
+    // Glass tint and diagonal shine, still clipped to the window.
+    cabinOpening(); c.fillStyle = 'rgba(125,220,255,0.14)'; c.fill();
+    c.strokeStyle = 'rgba(255,255,255,0.24)'; c.lineWidth = 5; c.lineCap = 'round';
+    c.beginPath(); c.moveTo(2, -104); c.lineTo(20, -54); c.stroke();
+    c.beginPath(); c.moveTo(14, -104); c.lineTo(30, -58); c.stroke();
+    c.restore();
+
+    // Window frame + pillar.
+    cabinOpening(); c.strokeStyle = '#0a1236'; c.lineWidth = 6; c.lineJoin = 'round'; c.stroke();
+    c.strokeStyle = 'rgba(210,255,250,0.45)'; c.lineWidth = 2.4;
+    c.beginPath(); c.moveTo(-31, -96); c.lineTo(13, -96); c.stroke();
+
+    // ---- Small skeleton snake mascot riding in the truck bed ----
+    // Drawn over the bed wall so it reads clearly as a passenger.
+    const mBob = Math.sin(time * 2.8 + 1) * 1.7 + Math.sin(time * 1.7) * 0.8 * (opts.title ? 1 : 0);
+    c.save();
+    c.translate(-86, -53 + mBob);
+    // Coiled body (bone-white spiral with a dark outline)
+    c.lineCap = 'round'; c.lineJoin = 'round';
+    c.strokeStyle = '#2a133d'; c.lineWidth = 18;
+    c.beginPath(); c.moveTo(-17, 6); c.bezierCurveTo(-24, -16, 4, -23, 12, -7); c.bezierCurveTo(18, 6, -1, 12, -5, -2); c.stroke();
+    c.strokeStyle = '#fff3d6'; c.lineWidth = 11;
+    c.beginPath(); c.moveTo(-17, 6); c.bezierCurveTo(-24, -16, 4, -23, 12, -7); c.bezierCurveTo(18, 6, -1, 12, -5, -2); c.stroke();
+    c.strokeStyle = '#6f5c9e'; c.lineWidth = 2.4;
+    for (const [sx, sy, sa] of [[-16, -5, -0.5], [-9, -13, -0.1], [1, -15, 0.2], [9, -10, 0.6]]) {
+      c.beginPath(); c.moveTo(sx - Math.sin(sa) * 5, sy - Math.cos(sa) * 5); c.lineTo(sx + Math.sin(sa) * 5, sy + Math.cos(sa) * 5); c.stroke();
+    }
+    // Mascot skull, facing the road
+    c.save(); c.translate(4, -21); c.rotate(Math.sin(time * 1.6 + 0.5) * 0.08);
+    c.fillStyle = '#fff3d6'; c.strokeStyle = '#2a133d'; c.lineWidth = 4;
+    c.beginPath(); c.moveTo(-12, 2); c.bezierCurveTo(-18, -8, -11, -19, 1, -18); c.bezierCurveTo(12, -17, 18, -8, 16, 2);
+    c.bezierCurveTo(15, 8, 9, 9, 5, 9); c.lineTo(-5, 10); c.bezierCurveTo(-9, 10, -11, 7, -12, 2); c.closePath(); c.fill(); c.stroke();
+    fillRoundRect(c, -4, 7, 19, 8, 4, '#fff3d6', '#2a133d', 3.4);
+    c.strokeStyle = '#2a133d'; c.lineWidth = 2;
+    c.beginPath(); c.moveTo(4, 9); c.lineTo(4, 14); c.moveTo(9, 9); c.lineTo(9, 14); c.stroke();
+    // Big happy eye sockets
+    c.fillStyle = '#2a133d';
+    c.beginPath(); c.ellipse(2, -5, 4.9, 5.3, 0, 0, TAU); c.fill();
+    c.beginPath(); c.ellipse(11, -5.5, 4.3, 5, 0, 0, TAU); c.fill();
+    c.fillStyle = '#fff'; c.beginPath(); c.arc(3.3, -6.2, 1.5, 0, TAU); c.fill(); c.beginPath(); c.arc(12.2, -6.6, 1.4, 0, TAU); c.fill();
+    c.beginPath(); c.moveTo(9, 0); c.lineTo(7, 3.6); c.lineTo(11.5, 3.6); c.closePath(); c.fill();
+    // Pink forked tongue, flicking now and then
+    const tongue = (Math.sin(time * 2.2) > 0.55) ? 5 + Math.sin(time * 14) * 1.6 : 0;
+    if (tongue > 0.5) {
+      c.strokeStyle = '#ff5fa2'; c.lineWidth = 2.6; c.lineCap = 'round';
+      c.beginPath(); c.moveTo(14, 7); c.quadraticCurveTo(20, 9, 17 + tongue, 13); c.stroke();
+      c.beginPath(); c.moveTo(14, 8); c.quadraticCurveTo(20, 12, 20 + tongue * 0.7, 15); c.stroke();
+    }
+    c.restore();
+    c.restore();
+
+    // Bed rail and a little tailgate detail in front of the mascot's coil.
+    c.strokeStyle = '#0a1236'; c.lineWidth = 6; c.lineCap = 'round';
+    c.beginPath(); c.moveTo(-110, -52); c.lineTo(-64, -52); c.stroke();
+    c.strokeStyle = '#7dffe4'; c.lineWidth = 2.6;
+    c.beginPath(); c.moveTo(-108, -53); c.lineTo(-66, -53); c.stroke();
+
+    c.restore(); // end body bounce
+    c.restore(); // end truck transform
+  }
+
+  // =====================================================================
+  //  THE SKELETON SNAKE — the other way to play
+  // =====================================================================
+  // Sample body points at equal spacing along the head's trail. The head
+  // itself is not in snakeTrail, so pts[0] is the head and pts[1..count] follow.
+  function snakeBodyPoints(spacing, count, head) {
+    const pts = [{ x: head.x, y: head.y }];
+    let cursor = pts[0], remaining = spacing;
+    for (let i = 0; i < snakeTrail.length && pts.length <= count; i++) {
+      const p = snakeTrail[i];
+      let dx = p.x - cursor.x, dy = p.y - cursor.y, d = Math.hypot(dx, dy);
+      while (d >= remaining && pts.length <= count) {
+        cursor = { x: cursor.x + dx / d * remaining, y: cursor.y + dy / d * remaining };
+        pts.push(cursor);
+        remaining = spacing;
+        dx = p.x - cursor.x; dy = p.y - cursor.y; d = Math.hypot(dx, dy);
+      }
+      remaining -= d;
+      cursor = { x: p.x, y: p.y };
+    }
+    // Trail too short (standing still): stack the leftover points on the last one.
+    while (pts.length <= count) pts.push({ x: cursor.x, y: cursor.y });
+    return pts;
+  }
+
+  // The snake grows one body segment every 3 pops, up to a friendly maximum.
+  const SNAKE_BASE_SEGS = 7, SNAKE_MAX_SEGS = 18, SNAKE_POPS_PER_SEG = 3;
+  function snakeSegments() {
+    return Math.min(SNAKE_MAX_SEGS, SNAKE_BASE_SEGS + Math.floor(popCount / SNAKE_POPS_PER_SEG));
+  }
+
+  // Start the snake's body stretched out behind its head. 90 points (540*S of
+  // path) is more than the longest body needs: 18 segments need 432*S.
+  function resetSnakeTrail() {
+    snakeTrail = [];
+    const step = 6 * S, dir = player.facing || 1;
+    for (let i = 1; i <= 90; i++) snakeTrail.push({ x: player.x - dir * i * step, y: player.y + 2 * S });
+  }
+
+  // Draw the skeleton snake. pts[0] is the skull centre in screen pixels and
+  // pts[1..] are the body points along the trail. Sizes scale with s.
+  // opts: { tier 0..5, turbo, facing (1 right, -1 left), moving 0..1, title }
+  function drawSnake(c, pts, s, time, opts) {
+    opts = opts || {};
+    const tier = opts.tier || 0;
+    const facing = opts.facing || 1;
+    const count = pts.length - 1;
+    const head = pts[0];
+    const moving = opts.moving || 0;
+    const ink = '#2a133d';
+
+    // Legend snake and Turbo: the same spinning rainbow aura as the truck.
+    if (tier >= 5 || opts.turbo) drawAura(c, head.x - facing * 52 * s, head.y - 4 * s, s * 1.05, time);
+
+    // ---- Soft shadows on the lawn ----
+    c.fillStyle = 'rgba(7,2,20,0.4)';
+    c.beginPath(); c.ellipse(head.x, head.y + 42 * s, 36 * s, 10 * s, 0, 0, TAU); c.fill();
+    for (let i = 1; i <= count; i++) {
+      const w = Math.max(5, 17 - i * 0.7) * s;
+      c.beginPath(); c.ellipse(pts[i].x, pts[i].y + 15 * s, w, Math.max(2, w * 0.42), 0, 0, TAU); c.fill();
+    }
+
+    // ---- Bat wings (upgrade 3): one behind the body, one in front. They
+    //      sweep away from the head, along the back, so the skull never hides them.
+    function wing(i, far) {
+      const root = { x: pts[i].x, y: pts[i].y - 9 * s };
+      const k = (far ? 0.82 : 1) * Math.min(1, 0.55 + s * 0.5);
+      const w = 74 * s * k, h = 60 * s * k;
+      const flap = Math.sin(time * 8 + (far ? 0.5 : 0)) * 0.3;
+      c.save();
+      c.translate(root.x, root.y);
+      c.scale(-facing, 1);
+      c.rotate(flap);
+      c.beginPath();
+      c.moveTo(0, 0);
+      c.lineTo(w * 0.14, -h * 0.72);
+      c.quadraticCurveTo(w * 0.44, -h * 1.08, w * 0.84, -h * 0.94);
+      c.quadraticCurveTo(w * 0.64, -h * 0.64, w * 0.6, -h * 0.48);
+      c.quadraticCurveTo(w * 0.8, -h * 0.44, w * 0.94, -h * 0.32);
+      c.quadraticCurveTo(w * 0.72, -h * 0.26, w * 0.64, -h * 0.14);
+      c.quadraticCurveTo(w * 0.78, -h * 0.02, w * 0.78, h * 0.08);
+      c.quadraticCurveTo(w * 0.48, 0, w * 0.24, h * 0.12);
+      c.closePath();
+      if (far) c.fillStyle = '#4e268c';
+      else if (tier >= 5) {
+        const wg = c.createLinearGradient(0, 0, w, -h);
+        wg.addColorStop(0, '#ff6fb5'); wg.addColorStop(0.4, '#ffd23f'); wg.addColorStop(0.7, '#5cf07a'); wg.addColorStop(1, '#5cc8ff');
+        c.fillStyle = wg;
+      } else c.fillStyle = '#8a4fd8';
+      c.fill();
+      c.strokeStyle = ink; c.lineWidth = Math.max(2, 3.6 * s); c.lineJoin = 'round'; c.stroke();
+      // Wing bones.
+      c.strokeStyle = far ? 'rgba(255,255,255,0.16)' : 'rgba(255,255,255,0.36)';
+      c.lineWidth = Math.max(1.4, 2.2 * s); c.lineCap = 'round';
+      c.beginPath();
+      c.moveTo(w * 0.1, -h * 0.08); c.lineTo(w * 0.8, -h * 0.9);
+      c.moveTo(w * 0.12, 0); c.lineTo(w * 0.9, -h * 0.32);
+      c.moveTo(w * 0.1, h * 0.02); c.lineTo(w * 0.76, h * 0.05);
+      c.stroke();
+      c.restore();
+    }
+    if (tier >= 3) wing(4, true);
+
+    // ---- Ribbed bone body: outline pass, bone pass, then ribs ----
+    const widthAt = (i) => (34 - i * (18 / count)) * s;
+    c.lineCap = 'round'; c.lineJoin = 'round';
+    c.strokeStyle = ink;
+    for (let i = 0; i < count; i++) {
+      c.lineWidth = Math.max(5, widthAt(i) + 9 * s);
+      c.beginPath(); c.moveTo(pts[i].x, pts[i].y); c.lineTo(pts[i + 1].x, pts[i + 1].y); c.stroke();
+    }
+    c.strokeStyle = '#fff3d6';
+    for (let i = 0; i < count; i++) {
+      c.lineWidth = Math.max(3, widthAt(i));
+      c.beginPath(); c.moveTo(pts[i].x, pts[i].y); c.lineTo(pts[i + 1].x, pts[i + 1].y); c.stroke();
+    }
+    // Rib notches across the spine.
+    const ribCols = ['#ff4d6d', '#ff9a1f', '#ffe14d', '#58e66f', '#3fc6ff', '#a97bff'];
+    for (let i = 1; i < count; i++) {
+      const a = pts[i - 1], b = pts[i + 1];
+      let dx = b.x - a.x, dy = b.y - a.y; const dl = Math.hypot(dx, dy) || 1; dx /= dl; dy /= dl;
+      const nx = -dy, ny = dx, half = widthAt(i) * 0.42;
+      c.strokeStyle = tier >= 5 ? ribCols[(i - 1) % ribCols.length] : '#6f5c9e';
+      c.lineWidth = Math.max(1.6, 2.8 * s);
+      c.beginPath(); c.moveTo(pts[i].x + nx * half, pts[i].y + ny * half); c.lineTo(pts[i].x - nx * half, pts[i].y - ny * half); c.stroke();
+    }
+
+    // ---- Fiery dorsal spines and a tail flame (upgrade 1) ----
+    if (tier >= 1) {
+      // Start behind the skull (index 2), so no spine pokes out around the face.
+      for (let i = 2; i < count; i += 2) {
+        const p = pts[i];
+        const half = widthAt(i) * 0.4;
+        const f = 0.72 + 0.28 * Math.sin(time * 11 + i * 1.7);
+        const hgt = (16 + tier * 1.2) * s * f;
+        const lean = -facing * (7 + 3 * Math.sin(time * 9 + i * 1.3)) * s;
+        c.beginPath();
+        c.moveTo(p.x - 7 * s, p.y - half + 2 * s);
+        c.quadraticCurveTo(p.x + lean * 0.35 - 2 * s, p.y - half - hgt * 0.65, p.x + lean, p.y - half - hgt);
+        c.quadraticCurveTo(p.x + lean * 0.3 + 7 * s, p.y - half - hgt * 0.5, p.x + 7 * s, p.y - half + 2 * s);
+        c.closePath();
+        c.fillStyle = tier >= 5 ? '#ff4d8d' : '#ff9f1c'; c.fill();
+        c.strokeStyle = ink; c.lineWidth = Math.max(1.6, 2.6 * s); c.stroke();
+        c.beginPath();
+        c.moveTo(p.x - 3 * s, p.y - half + 1 * s);
+        c.quadraticCurveTo(p.x + lean * 0.4, p.y - half - hgt * 0.42, p.x + lean * 0.72, p.y - half - hgt * 0.62);
+        c.quadraticCurveTo(p.x + lean * 0.3 + 2 * s, p.y - half - hgt * 0.3, p.x + 3 * s, p.y - half + 1 * s);
+        c.closePath(); c.fillStyle = '#ffe14d'; c.fill();
+      }
+      // A little flame on the tip of the tail.
+      const tp = pts[count];
+      const tf = 0.75 + 0.25 * Math.sin(time * 13);
+      c.beginPath();
+      c.moveTo(tp.x + facing * 4 * s, tp.y - 4 * s);
+      c.quadraticCurveTo(tp.x + facing * (18 + 8 * tf) * s, tp.y - 9 * s, tp.x + facing * (26 + 10 * tf) * s, tp.y + 2 * s);
+      c.quadraticCurveTo(tp.x + facing * 18 * s, tp.y + 8 * s, tp.x + facing * 4 * s, tp.y + 8 * s);
+      c.closePath(); c.fillStyle = tier >= 5 ? '#ff4d8d' : '#ff9f1c'; c.fill();
+      c.strokeStyle = ink; c.lineWidth = Math.max(1.6, 2.6 * s); c.stroke();
+      c.beginPath();
+      c.moveTo(tp.x + facing * 6 * s, tp.y);
+      c.quadraticCurveTo(tp.x + facing * 14 * s, tp.y - 3 * s, tp.x + facing * (18 + 6 * tf) * s, tp.y + 2 * s);
+      c.quadraticCurveTo(tp.x + facing * 12 * s, tp.y + 5 * s, tp.x + facing * 6 * s, tp.y + 5 * s);
+      c.closePath(); c.fillStyle = '#ffe14d'; c.fill();
+    }
+
+    if (tier >= 3) wing(3, false);
+
+    // ---- The big friendly skull head ----
+    c.save();
+    c.translate(head.x, head.y);
+    const hk = 2.55 * s;
+    c.scale(facing * hk, hk);
+    c.rotate(Math.sin(time * 2.1) * 0.035);
+    c.lineJoin = 'round'; c.lineCap = 'round';
+
+    // Horns (upgrade 2) sit behind the skull.
+    if (tier >= 2) {
+      c.fillStyle = '#ffe9b8'; c.strokeStyle = ink; c.lineWidth = 1.9;
+      c.beginPath(); c.moveTo(2, -18); c.quadraticCurveTo(4, -31, 16, -34); c.quadraticCurveTo(9, -27, 9, -17); c.closePath(); c.fill(); c.stroke();
+      c.beginPath(); c.moveTo(-12, -15); c.quadraticCurveTo(-11, -33, 5, -41); c.quadraticCurveTo(-2, -30, -1, -14); c.closePath(); c.fill(); c.stroke();
+    }
+
+    // Cranium.
+    const sg = c.createRadialGradient(-5, -8, 2, 0, -2, 26);
+    sg.addColorStop(0, '#ffffff'); sg.addColorStop(0.55, '#fff2d0'); sg.addColorStop(1, '#e4c998');
+    c.fillStyle = sg; c.strokeStyle = ink; c.lineWidth = 1.9;
+    c.beginPath();
+    c.moveTo(-13, 3); c.bezierCurveTo(-21, -8, -13, -22, 1, -21);
+    c.bezierCurveTo(14, -20, 21, -9, 19, 2); c.bezierCurveTo(18, 8, 12, 10, 7, 10);
+    c.lineTo(-6, 11); c.bezierCurveTo(-10, 11, -12, 8, -13, 3); c.closePath(); c.fill(); c.stroke();
+    // Cheekbone hint.
+    c.strokeStyle = 'rgba(111,92,158,0.6)'; c.lineWidth = 1.2;
+    c.beginPath(); c.moveTo(-9, -1); c.quadraticCurveTo(-4, 3, -8, 7); c.stroke();
+
+    // Pink flame crest (behind any crown).
+    const crest = 1 + 0.12 * Math.sin(time * 11);
+    c.fillStyle = tier >= 5 ? '#ffd23f' : '#ff6fb5'; c.strokeStyle = ink; c.lineWidth = 1.6;
+    c.beginPath(); c.moveTo(-8, -19); c.quadraticCurveTo(-13, -28, -4, -26 * crest); c.quadraticCurveTo(-1, -35 * crest, 4, -25); c.quadraticCurveTo(8, -27, 7, -19); c.closePath(); c.fill(); c.stroke();
+
+    // Gold crown (upgrade 4).
+    if (tier >= 4) {
+      c.save(); c.translate(-2, -20);
+      c.beginPath();
+      c.moveTo(-10, 0); c.lineTo(-12, -11); c.lineTo(-6, -5); c.lineTo(0, -13); c.lineTo(6, -5); c.lineTo(12, -11); c.lineTo(10, 0); c.closePath();
+      const cg = c.createLinearGradient(0, -13, 0, 0);
+      cg.addColorStop(0, '#fffbd0'); cg.addColorStop(0.5, '#ffd23f'); cg.addColorStop(1, '#e07f12');
+      c.fillStyle = cg; c.strokeStyle = ink; c.lineWidth = 1.9; c.fill(); c.stroke();
+      c.fillStyle = '#ff5fa2'; c.beginPath(); c.arc(0, -2.8, 1.8, 0, TAU); c.fill();
+      c.fillStyle = '#62f2ff'; c.beginPath(); c.arc(-6.2, -2.4, 1.3, 0, TAU); c.fill(); c.beginPath(); c.arc(6.2, -2.4, 1.3, 0, TAU); c.fill();
+      c.restore();
+    }
+
+    // Big happy eye sockets with a bright glint.
+    for (const [ex, ey, er] of [[2.5, -6.5, 5.5], [13, -7, 4.9]]) {
+      c.fillStyle = ink; c.beginPath(); c.ellipse(ex, ey, er, er * 1.12, -0.08, 0, TAU); c.fill();
+      c.fillStyle = '#fff'; c.beginPath(); c.arc(ex + 1.3, ey - 1.2, 1.9, 0, TAU); c.fill();
+      c.fillStyle = '#ffe14d'; c.beginPath(); c.arc(ex + 2.7, ey + 0.9, 0.95, 0, TAU); c.fill();
+    }
+    // Nose hole.
+    c.fillStyle = ink; c.beginPath(); c.moveTo(11.5, 0); c.lineTo(8.5, 4.4); c.lineTo(14.2, 4.4); c.closePath(); c.fill();
+    // Grin line between skull and jaw.
+    c.strokeStyle = ink; c.lineWidth = 1.5;
+    c.beginPath(); c.moveTo(-4, 9.2); c.quadraticCurveTo(4, 11.5, 14, 8); c.stroke();
+
+    // Jaw, opening a little with speed.
+    const jawOpen = 2.2 + moving * 2.6;
+    c.save(); c.translate(2, 10.5); c.rotate(jawOpen * 0.02);
+    fillRoundRect(c, -7, -1.5, 24, 9.5, 4.5, '#fff2d0', ink, 1.9);
+    c.strokeStyle = ink; c.lineWidth = 1;
+    for (const tx of [3.5, 9, 14]) { c.beginPath(); c.moveTo(tx, 0.2); c.lineTo(tx, 6.2); c.stroke(); }
+    c.restore();
+    // Long fangs (upgrade 2).
+    if (tier >= 2) {
+      c.fillStyle = '#fffbe8'; c.strokeStyle = ink; c.lineWidth = 1.3;
+      for (const [fx, fy, fl] of [[7.5, 9.6, 7], [14, 8.6, 6]]) {
+        c.beginPath(); c.moveTo(fx - 2.3, fy); c.lineTo(fx + 2.3, fy); c.lineTo(fx + 0.5, fy + fl); c.closePath(); c.fill(); c.stroke();
+      }
+    }
+    // Forked pink tongue, flicking now and then.
+    if (Math.sin(time * 2.4) > 0.3) {
+      const tw = 5 + Math.sin(time * 15) * 1.6;
+      c.strokeStyle = '#ff5fa2'; c.lineWidth = 1.5; c.lineCap = 'round';
+      c.beginPath(); c.moveTo(13, 6); c.quadraticCurveTo(19, 8, 16 + tw, 12.5); c.stroke();
+      c.beginPath(); c.moveTo(13, 7); c.quadraticCurveTo(19, 11, 19 + tw * 0.7, 14.5); c.stroke();
+    }
+    c.restore();
+  }
+
+  // A gently swaying body for the snake while it idles on the title screen.
+  function titleSnakePoints(time) {
+    const k = titleLayout.truckScale;
+    const cx = titleLayout.truckX, baseY = H - 11;
+    const pts = [{ x: cx + 54 * k, y: baseY - 46 * k + Math.sin(time * 2.2) * 3.5 * k }];
+    const n = 7;
+    for (let i = 1; i <= n; i++) {
+      const t = i / n;
+      pts.push({
+        x: cx + 54 * k - i * 25 * k,
+        y: baseY - 22 * k + Math.sin(time * 2.6 + i * 0.9) * 6 * k * (0.35 + 0.65 * t) - (i > n - 2 ? (i - (n - 2)) * 4 * k : 0),
+      });
+    }
+    return pts;
+  }
+
+  // =====================================================================
+  //  TITLE SCREEN DRAWING
+  // =====================================================================
+  const TITLE_SCHEMES = {
+    sun: ['#fff9cf', '#ffd53f', '#ff8f2a'],
+    candy: ['#fff0fb', '#ff8fc9', '#ff3d8f'],
+    mint: ['#e6fff5', '#5ff2b8', '#11b7a0'],
+  };
+
+  function drawTitleText(c, opts) {
+    const lines = titleLayout.lines;
+    c.save();
+    c.textAlign = 'center'; c.textBaseline = 'middle'; c.lineJoin = 'round'; c.miterLimit = 2;
+
+    lines.forEach((line, li) => {
+      const scheme = TITLE_SCHEMES[line.scheme];
+      const size = line.size;
+      c.font = '900 ' + size + 'px ' + FONT;
+      const letters = Array.from(line.text);
+      const widths = letters.map(ch => c.measureText(ch).width + (ch === ' ' ? 0 : size * 0.012));
+      const total = widths.reduce((a, b) => a + b, 0);
+      let cursor = W / 2 - total / 2;
+      const grad = c.createLinearGradient(0, line.y - size * 0.45, 0, line.y + size * 0.45);
+      grad.addColorStop(0, scheme[0]); grad.addColorStop(0.48, scheme[1]); grad.addColorStop(1, scheme[2]);
+      const outline = size * 0.115;
+      letters.forEach((ch, i) => {
+        const cx = cursor + widths[i] / 2;
+        cursor += widths[i];
+        if (ch === ' ') return;
+        const wave = Math.sin(titleTime * 1.8 + i * 0.55 + li * 1.3);
+        const bob = wave * size * 0.032;
+        const rot = Math.sin(titleTime * 1.25 + i * 0.7 + li) * 0.022;
+        c.save(); c.translate(cx, line.y + bob); c.rotate(rot);
+        // Drop shadow
+        c.fillStyle = 'rgba(15,4,42,0.55)'; c.fillText(ch, 0, size * 0.085);
+        // Thick plum outline
+        c.lineWidth = outline; c.strokeStyle = '#250a4b'; c.strokeText(ch, 0, 0);
+        // Thin bright inner rim
+        c.lineWidth = outline * 0.36; c.strokeStyle = 'rgba(255,255,255,0.28)'; c.strokeText(ch, 0, 0);
+        // Gradient fill
+        c.fillStyle = grad; c.fillText(ch, 0, 0);
+        // Glossy top glint
+        c.save(); c.globalAlpha = 0.34; c.fillStyle = '#fff'; c.beginPath(); c.ellipse(-widths[i] * 0.12, -size * 0.27, widths[i] * 0.2, size * 0.045, -0.16, 0, TAU); c.fill(); c.restore();
+        c.restore();
+      });
+    });
+
+    // ---- Dedication: For Ollie Beebe ----
+    const ded = TITLE_DEDICATION, ds = titleLayout.dedSize, dy = titleLayout.dedY;
+    // soft dark ribbon for readability on busy backgrounds
+    c.font = '900 ' + ds + 'px ' + FONT;
+    const dw = c.measureText(ded).width;
+    const rg = c.createLinearGradient(0, dy - ds * 0.6, 0, dy + ds * 0.6);
+    rg.addColorStop(0, 'rgba(26,9,62,0.55)'); rg.addColorStop(0.5, 'rgba(26,9,62,0.36)'); rg.addColorStop(1, 'rgba(26,9,62,0.55)');
+    c.fillStyle = rg;
+    c.beginPath(); c.ellipse(W / 2, dy, dw * 0.61 + ds * 0.9, ds * 0.72, 0, 0, TAU); c.fill();
+
+    const dgrad = c.createLinearGradient(0, dy - ds * 0.5, 0, dy + ds * 0.5);
+    dgrad.addColorStop(0, '#ffffff'); dgrad.addColorStop(0.5, '#ffe4f6'); dgrad.addColorStop(1, '#ff9edb');
+    c.save();
+    c.translate(W / 2, dy + Math.sin(titleTime * 2.1) * ds * 0.035);
+    c.rotate(-0.018);
+    c.textAlign = 'center'; c.textBaseline = 'middle'; c.lineJoin = 'round';
+    c.fillStyle = 'rgba(15,4,42,0.55)'; c.fillText(ded, ds * 0.025, ds * 0.075);
+    c.lineWidth = ds * 0.19; c.strokeStyle = '#2a0b52'; c.strokeText(ded, 0, 0);
+    c.lineWidth = ds * 0.07; c.strokeStyle = 'rgba(255,255,255,0.35)'; c.strokeText(ded, 0, 0);
+    c.fillStyle = dgrad; c.fillText(ded, 0, 0);
+    c.restore();
+
+    // Two little hearts hugging the dedication.
+    const hb = Math.sin(titleTime * 2.6) * ds * 0.08;
+    for (const side of [-1, 1]) {
+      const hx = W / 2 + side * (dw / 2 + ds * 0.58);
+      c.save(); c.translate(hx, dy - ds * 0.06 + side * hb); c.rotate(side * -0.18);
+      heartPath(c, 0, 0, ds * 0.36); c.fillStyle = '#ff5fa2'; c.fill(); c.strokeStyle = '#2a0b52'; c.lineWidth = Math.max(3, ds * 0.09); c.lineJoin = 'round'; c.stroke();
+      c.fillStyle = 'rgba(255,255,255,0.5)'; c.beginPath(); c.ellipse(-ds * 0.07, -ds * 0.1, ds * 0.055, ds * 0.035, -0.5, 0, TAU); c.fill();
+      c.restore();
+    }
+
+    // ---- Byline: by Uncle Mark (under the dedication, same friendly lettering) ----
+    const by = TITLE_BYLINE, bs = titleLayout.bySize, byy = titleLayout.byY;
+    c.font = '900 ' + bs + 'px ' + FONT;
+    const bw = c.measureText(by).width;
+    // soft dark ribbon to keep the warm letters readable on busy backgrounds
+    const brg = c.createLinearGradient(0, byy - bs * 0.6, 0, byy + bs * 0.6);
+    brg.addColorStop(0, 'rgba(26,9,62,0.5)'); brg.addColorStop(0.5, 'rgba(26,9,62,0.3)'); brg.addColorStop(1, 'rgba(26,9,62,0.5)');
+    c.fillStyle = brg;
+    c.beginPath(); c.ellipse(W / 2, byy, bw * 0.62 + bs * 0.85, bs * 0.7, 0, 0, TAU); c.fill();
+
+    const bgrad = c.createLinearGradient(0, byy - bs * 0.5, 0, byy + bs * 0.5);
+    bgrad.addColorStop(0, '#fffde0'); bgrad.addColorStop(0.5, '#ffec9c'); bgrad.addColorStop(1, '#ffc857');
+    c.save();
+    c.translate(W / 2, byy + Math.sin(titleTime * 2.3 + 0.8) * bs * 0.035);
+    c.rotate(0.014);
+    c.textAlign = 'center'; c.textBaseline = 'middle'; c.lineJoin = 'round';
+    c.fillStyle = 'rgba(15,4,42,0.55)'; c.fillText(by, bs * 0.025, bs * 0.075);
+    c.lineWidth = bs * 0.2; c.strokeStyle = '#2a0b52'; c.strokeText(by, 0, 0);
+    c.lineWidth = bs * 0.07; c.strokeStyle = 'rgba(255,255,255,0.32)'; c.strokeText(by, 0, 0);
+    c.fillStyle = bgrad; c.fillText(by, 0, 0);
+    c.restore();
+    c.restore();
+  }
+
+  function drawStartButton(c) {
+    const b = titleLayout.button;
+    const pulse = 1 + Math.sin(titleTime * 3.4) * 0.022;
+    const cx = b.x + b.w / 2, cy = b.y + b.h / 2;
+    c.save();
+    c.translate(cx, cy); c.scale(pulse, pulse); c.translate(-cx, -cy);
+
+    // Warm glow behind the button
+    const glow = c.createRadialGradient(cx, cy, b.h * 0.3, cx, cy, b.w * 0.62);
+    glow.addColorStop(0, 'rgba(160,255,90,0.34)'); glow.addColorStop(0.55, 'rgba(110,240,120,0.12)'); glow.addColorStop(1, 'rgba(110,240,120,0)');
+    c.fillStyle = glow; c.beginPath(); c.ellipse(cx, cy, b.w * 0.62, b.h * 1.0, 0, 0, TAU); c.fill();
+
+    // Chunky drop shadow
+    fillRoundRect(c, b.x, b.y + 9, b.w, b.h, b.h * 0.48, '#0d3a24');
+    // Main capsule with a green gradient
+    const g = c.createLinearGradient(0, b.y, 0, b.y + b.h);
+    g.addColorStop(0, '#c8ff72'); g.addColorStop(0.45, '#5ee65d'); g.addColorStop(1, '#1fb54e');
+    fillRoundRect(c, b.x, b.y, b.w, b.h, b.h * 0.48, g, '#123c24', Math.max(5, b.h * 0.075));
+    // Inner highlight
+    c.strokeStyle = 'rgba(255,255,255,0.45)'; c.lineWidth = Math.max(3, b.h * 0.04); c.lineCap = 'round';
+    c.beginPath(); c.moveTo(b.x + b.h * 0.5, b.y + b.h * 0.17); c.lineTo(b.x + b.w - b.h * 0.5, b.y + b.h * 0.17); c.stroke();
+    c.strokeStyle = 'rgba(9,70,34,0.3)'; c.lineWidth = Math.max(3, b.h * 0.035);
+    c.beginPath(); c.moveTo(b.x + b.h * 0.55, b.y + b.h * 0.86); c.lineTo(b.x + b.w - b.h * 0.55, b.y + b.h * 0.86); c.stroke();
+
+    // Play symbol and label, centered together as one group.
+    const label = 'TAP TO START';
+    const iconSize = b.h * 0.5;
+    let fontSize = b.h * 0.4;
+    c.font = '900 ' + fontSize + 'px ' + FONT;
+    let tw = c.measureText(label).width;
+    const maxGroupW = b.w - Math.max(28, b.h * 0.52);
+    if (iconSize + fontSize * 0.3 + tw > maxGroupW) {
+      fontSize *= (maxGroupW - iconSize) / (fontSize * 0.3 + tw);
+      c.font = '900 ' + fontSize + 'px ' + FONT;
+      tw = c.measureText(label).width;
+    }
+    const groupW = iconSize + fontSize * 0.3 + tw;
+    const startX = cx - groupW / 2;
+    const iconX = startX + iconSize * 0.46;
+
+    // Play triangle
+    c.save();
+    c.translate(iconX, cy); c.rotate(Math.sin(titleTime * 3.4) * 0.04);
+    c.beginPath(); c.moveTo(-iconSize * 0.32, -iconSize * 0.46); c.lineTo(iconSize * 0.5, 0); c.lineTo(-iconSize * 0.32, iconSize * 0.46); c.closePath();
+    const pg = c.createLinearGradient(0, -iconSize * 0.5, 0, iconSize * 0.5);
+    pg.addColorStop(0, '#fff6a8'); pg.addColorStop(0.5, '#ffd23f'); pg.addColorStop(1, '#ff9a1f');
+    c.fillStyle = pg; c.fill(); c.strokeStyle = '#3c1c0c'; c.lineWidth = Math.max(4, b.h * 0.055); c.lineJoin = 'round'; c.stroke();
+    c.restore();
+
+    // Label
+    c.textAlign = 'left'; c.textBaseline = 'middle'; c.lineJoin = 'round';
+    const tx = startX + iconSize + fontSize * 0.3;
+    c.fillStyle = 'rgba(8,52,28,0.55)'; c.fillText(label, tx, cy + fontSize * 0.085);
+    c.lineWidth = fontSize * 0.2; c.strokeStyle = '#0e3d26'; c.strokeText(label, tx, cy);
+    c.fillStyle = '#fffbe0'; c.fillText(label, tx, cy - fontSize * 0.015);
+    c.restore();
+  }
+
+  // ---- Title chooser: two big picture buttons for TRUCK and SNAKE ----
+  function drawTruckChip(c, x, y, r) {
+    c.save(); c.translate(x, y); c.scale(r / 30, r / 30);
+    const ink = '#0a1236';
+    // Body, cab, window, pink stripe and headlight.
+    fillRoundRect(c, -26, -10, 50, 17, 5, '#2ee0c3', ink, 3.4);
+    c.beginPath(); c.moveTo(-15, -9); c.lineTo(-12, -23); c.quadraticCurveTo(-11, -26, -7, -26); c.lineTo(1, -26); c.quadraticCurveTo(5, -26, 7, -22); c.lineTo(13, -9); c.closePath();
+    c.fillStyle = '#2ee0c3'; c.fill(); c.strokeStyle = ink; c.lineWidth = 3.4; c.lineJoin = 'round'; c.stroke();
+    fillRoundRect(c, -9, -22, 12, 9, 2.5, '#211144', ink, 2);
+    fillRoundRect(c, -24, -1, 46, 5, 2.5, '#ff4f9e', null, 0);
+    c.fillStyle = '#ffe14d'; c.strokeStyle = ink; c.lineWidth = 2; c.beginPath(); c.arc(21, -3.5, 3.2, 0, TAU); c.fill(); c.stroke();
+    // Chunky tires.
+    for (const wx of [-14, 13]) {
+      c.fillStyle = '#1d1530'; c.strokeStyle = ink; c.lineWidth = 3;
+      c.beginPath(); c.arc(wx, 8, 8.6, 0, TAU); c.fill(); c.stroke();
+      c.fillStyle = '#ff7ec4'; c.beginPath(); c.arc(wx, 8, 3.9, 0, TAU); c.fill();
+      c.fillStyle = '#ffd447'; c.beginPath(); c.arc(wx, 8, 1.3, 0, TAU); c.fill();
+    }
+    c.restore();
+  }
+
+  function drawSnakeChip(c, x, y, r) {
+    c.save(); c.translate(x, y); c.scale(r / 30, r / 30);
+    const ink = '#2a133d';
+    c.lineCap = 'round'; c.lineJoin = 'round';
+    // Curled bone body.
+    const body = () => {
+      c.beginPath();
+      c.moveTo(-21, 11);
+      c.bezierCurveTo(-2, 20, 16, 12, 6, 1);
+      c.bezierCurveTo(-4, -9, -10, 3, 2, 8);
+    };
+    c.strokeStyle = ink; c.lineWidth = 14; body(); c.stroke();
+    c.strokeStyle = '#fff3d6'; c.lineWidth = 8.5; body(); c.stroke();
+    // Skull head.
+    c.fillStyle = '#fff3d6'; c.strokeStyle = ink; c.lineWidth = 3.2;
+    c.beginPath(); c.ellipse(11, -10, 11.5, 9.2, -0.12, 0, TAU); c.fill(); c.stroke();
+    fillRoundRect(c, 12, -5.2, 11, 6, 3, '#fff3d6', ink, 2.6);
+    c.fillStyle = ink; c.beginPath(); c.arc(11, -11.5, 2.7, 0, TAU); c.fill(); c.beginPath(); c.arc(17.5, -11, 2.2, 0, TAU); c.fill();
+    c.fillStyle = '#fff'; c.beginPath(); c.arc(11.8, -12.3, 0.9, 0, TAU); c.fill(); c.beginPath(); c.arc(18.1, -11.8, 0.8, 0, TAU); c.fill();
+    // Pink flame crest.
+    c.fillStyle = '#ff6fb5'; c.strokeStyle = ink; c.lineWidth = 2.2;
+    c.beginPath(); c.moveTo(0, -15); c.quadraticCurveTo(-1, -25, 7, -21); c.quadraticCurveTo(11, -26, 13, -19); c.closePath(); c.fill(); c.stroke();
+    // Forked tongue.
+    c.strokeStyle = '#ff5fa2'; c.lineWidth = 2.4;
+    c.beginPath(); c.moveTo(23, -2); c.lineTo(29, -1); c.moveTo(23, -1); c.lineTo(28, 3.5); c.stroke();
+    c.restore();
+  }
+
+  function drawModeButtons(c) {
+    if (!titleLayout || !titleLayout.modeButtons) return;
+    const mb = titleLayout.modeButtons;
+    for (const key of ['truck', 'snake']) {
+      const b = mb[key];
+      const on = mode === key;
+      const pop = 1 + (on ? modePulse * 0.12 + Math.sin(titleTime * 3.1) * 0.025 : 0);
+      c.save();
+      c.translate(b.x, b.y); c.scale(pop, pop);
+      if (on) {
+        const glow = c.createRadialGradient(0, 0, b.r * 0.6, 0, 0, b.r * 2.1);
+        glow.addColorStop(0, 'rgba(255,214,80,0.5)'); glow.addColorStop(0.6, 'rgba(255,170,60,0.16)'); glow.addColorStop(1, 'rgba(255,170,60,0)');
+        c.fillStyle = glow; c.beginPath(); c.arc(0, 0, b.r * 2.1, 0, TAU); c.fill();
+      }
+      // Chunky plate.
+      c.fillStyle = 'rgba(8,3,24,0.4)'; c.beginPath(); c.arc(0, 5, b.r + 1, 0, TAU); c.fill();
+      const g = c.createLinearGradient(0, -b.r, 0, b.r);
+      if (on) { g.addColorStop(0, '#5a2c9c'); g.addColorStop(1, '#2a1158'); }
+      else { g.addColorStop(0, '#3a2266'); g.addColorStop(1, '#1c0d3c'); }
+      c.fillStyle = g; c.beginPath(); c.arc(0, 0, b.r, 0, TAU); c.fill();
+      c.strokeStyle = on ? '#ffd447' : '#9385bc'; c.lineWidth = on ? Math.max(4.5, b.r * 0.16) : 3; c.stroke();
+      if (on) { c.strokeStyle = 'rgba(255,255,255,0.5)'; c.lineWidth = 2; c.beginPath(); c.arc(0, 0, b.r - 5.5, Math.PI * 1.08, Math.PI * 1.72); c.stroke(); }
+      // Picture.
+      c.globalAlpha = on ? 1 : 0.72;
+      if (key === 'truck') drawTruckChip(c, 0, 0, b.r * 0.6);
+      else drawSnakeChip(c, -1, 1, b.r * 0.62);
+      c.globalAlpha = 1;
+      c.restore();
+      // Name tag above the circle.
+      const fs = clamp(b.r * 0.66, 13, 23);
+      c.save();
+      c.translate(b.x, b.y - b.r - fs * 0.72);
+      c.font = '900 ' + fs + 'px ' + FONT; c.textAlign = 'center'; c.textBaseline = 'middle'; c.lineJoin = 'round';
+      c.fillStyle = 'rgba(12,4,38,0.6)'; c.fillText(b.label, 0, fs * 0.1);
+      c.lineWidth = fs * 0.3; c.strokeStyle = on ? '#3a1408' : '#230b46'; c.strokeText(b.label, 0, 0);
+      c.fillStyle = on ? '#ffe14d' : '#cfc0ee'; c.fillText(b.label, 0, 0);
+      c.restore();
+    }
+  }
+
+  function drawTitle(now) {
+    if (titleLayout) {
+      // Dim the top a little so the title pops.
+      const scrim = ctx.createLinearGradient(0, 0, 0, horizon * 1.35);
+      scrim.addColorStop(0, 'rgba(11,4,34,0.46)'); scrim.addColorStop(0.7, 'rgba(11,4,34,0.22)'); scrim.addColorStop(1, 'rgba(11,4,34,0)');
+      ctx.fillStyle = scrim; ctx.fillRect(0, 0, W, horizon * 1.35);
+
+      // The chosen character idles at the bottom: truck or snake.
+      if (mode === 'snake') {
+        drawSnake(ctx, titleSnakePoints(titleTime), titleLayout.truckScale, titleTime, { tier: 0, facing: 1, moving: 0, title: true });
+      } else {
+        const frac = (titleTime % BEAT_PERIOD) / BEAT_PERIOD;
+        const lift = (0.5 - 0.5 * Math.cos(TAU * frac)) * 12;
+        const squash = (0.5 - 0.5 * Math.cos(TAU * frac)) * 0.055;
+        drawTruck(ctx, titleLayout.truckX, titleLayout.truckY, titleLayout.truckScale, 1, titleTime, {
+          spin: Math.sin(titleTime * 0.8) * 0.06, bounce: lift, tireSquash: squash, title: true, moving: 0,
+        });
+      }
+      drawModeButtons(ctx);
+      drawTitleText(ctx);
+      drawStartButton(ctx);
+    }
+    drawSoundButton(ctx);
+  }
+
+  // =====================================================================
+  //  HUD AND SOUND BUTTON
+  // =====================================================================
+  function hudMetrics() {
+    const btn = soundButtonInfo();
+    const left = 14, top = 12;
+    const rightLimit = btn.x - btn.r - 10;
+    const availW = Math.max(140, rightLimit - left);
+    const maxW = Math.min(availW, 560);
+    const pad = Math.round(clamp(10 * S + 4, 8, 14));
+    const badge = clamp(58 * S, 44, 68);            // level number badge
+    const cols = 6;
+    let pip = clamp(26 * S, 19, 32);                 // one pumpkin pip
+    let gap = Math.max(2, Math.round(pip * 0.16));
+    // Shrink the pips (never the badge) if the plate would run into the sound button.
+    const fixedW = pad * 3 + badge;
+    const naturalGrid = cols * pip + (cols - 1) * gap;
+    if (fixedW + naturalGrid > maxW) {
+      const fit = clamp((maxW - fixedW) / naturalGrid, 0.5, 1);
+      pip = Math.max(14, Math.floor(pip * fit));
+      gap = Math.max(2, Math.round(gap * fit));
+    }
+    const gridW = cols * pip + (cols - 1) * gap;
+    return { left, top, pad, badge, cols, pip, gap, gridW };
+  }
+
+  function drawSoundButton(c) {
+    const b = soundButtonInfo();
+    const pop = 1 + soundBump * 0.16;
+    c.save(); c.translate(b.x, b.y); c.scale(pop, pop);
+    c.fillStyle = 'rgba(8,3,24,0.35)'; c.beginPath(); c.arc(0, 4, b.r + 2, 0, TAU); c.fill();
+    const g = c.createLinearGradient(0, -b.r, 0, b.r);
+    g.addColorStop(0, '#45207e'); g.addColorStop(1, '#1d0c45');
+    c.fillStyle = g; c.beginPath(); c.arc(0, 0, b.r, 0, TAU); c.fill();
+    c.strokeStyle = soundOn ? '#ffd447' : '#9385bc'; c.lineWidth = Math.max(3.5, b.r * 0.12); c.stroke();
+    // speaker cone
+    const s = b.r * 0.52;
+    c.fillStyle = soundOn ? '#fff4cc' : '#b3a6d4';
+    c.strokeStyle = soundOn ? '#fff4cc' : '#b3a6d4'; c.lineWidth = Math.max(3, b.r * 0.11); c.lineCap = 'round'; c.lineJoin = 'round';
+    c.beginPath();
+    c.moveTo(-s * 0.95, -s * 0.3); c.lineTo(-s * 0.45, -s * 0.3); c.lineTo(s * 0.12, -s * 0.82);
+    c.lineTo(s * 0.12, s * 0.82); c.lineTo(-s * 0.45, s * 0.3); c.lineTo(-s * 0.95, s * 0.3); c.closePath();
+    c.fill(); c.stroke();
+    if (soundOn) {
+      c.beginPath(); c.arc(s * 0.25, 0, s * 0.56, -0.85, 0.85); c.stroke();
+      c.beginPath(); c.arc(s * 0.25, 0, s * 0.98, -0.8, 0.8); c.stroke();
+    } else {
+      c.strokeStyle = '#ff7f9e'; c.lineWidth = Math.max(3.5, b.r * 0.12);
+      c.beginPath(); c.moveTo(s * 0.62, -s * 0.42); c.lineTo(s * 1.25, s * 0.42); c.moveTo(s * 1.25, -s * 0.42); c.lineTo(s * 0.62, s * 0.42); c.stroke();
+    }
+    c.restore();
+  }
+
+  function drawHUD(c) {
+    const m = hudMetrics();
+    const goal = levelGoal(level);
+    const rows = Math.ceil(goal / 6);
+    const gridH = rows * m.pip + (rows - 1) * m.gap;
+    const innerH = Math.max(m.badge, gridH);
+    const w = m.pad * 3 + m.badge + m.gridW;
+    const h = m.pad * 2 + innerH;
+    const appear = easeOutBack(clamp(hudAppear, 0, 1));
+    const pulse = levelPulse > 0 ? Math.sin(Math.PI * clamp(1 - levelPulse, 0, 1)) : 0;
+
+    c.save();
+    c.globalAlpha = clamp(hudAppear * 2.2, 0, 1);
+    c.translate(m.left, m.top + h / 2); c.scale(appear * (1 + pulse * 0.07), appear * (1 + pulse * 0.07)); c.translate(0, -h / 2);
+
+    // Plate
+    c.fillStyle = 'rgba(5,2,16,0.35)'; roundRect(c, 0, 5, w, h, h * 0.34); c.fill();
+    const pg = c.createLinearGradient(0, 0, 0, h);
+    pg.addColorStop(0, 'rgba(61,29,118,0.95)'); pg.addColorStop(1, 'rgba(28,12,67,0.95)');
+    fillRoundRect(c, 0, 0, w, h, h * 0.34, pg, levelPulse > 0 ? '#ffe14d' : '#c49bff', 2.8 + pulse * 1.6);
+    c.strokeStyle = 'rgba(255,255,255,0.2)'; c.lineWidth = 2; c.lineCap = 'round';
+    c.beginPath(); c.moveTo(h * 0.34, 5); c.lineTo(w - h * 0.34, 5); c.stroke();
+
+    // Level badge: a golden medal with the level number.
+    const bx = m.pad + m.badge / 2, by = m.pad + innerH / 2;
+    c.save();
+    c.translate(bx, by); c.scale(1 + pulse * 0.22, 1 + pulse * 0.22);
+    c.fillStyle = 'rgba(8,3,24,0.4)'; c.beginPath(); c.arc(0, 3, m.badge * 0.5, 0, TAU); c.fill();
+    const bg = c.createRadialGradient(-m.badge * 0.16, -m.badge * 0.2, m.badge * 0.05, 0, 0, m.badge * 0.55);
+    bg.addColorStop(0, '#fff7b0'); bg.addColorStop(0.5, '#ffc93a'); bg.addColorStop(1, '#e0740f');
+    c.fillStyle = bg; c.strokeStyle = '#3a1408'; c.lineWidth = Math.max(3.5, m.badge * 0.09);
+    c.beginPath(); c.arc(0, 0, m.badge * 0.46, 0, TAU); c.fill(); c.stroke();
+    c.strokeStyle = 'rgba(255,255,255,0.55)'; c.lineWidth = Math.max(2, m.badge * 0.04); c.lineCap = 'round';
+    c.beginPath(); c.arc(0, 0, m.badge * 0.35, Math.PI * 1.05, Math.PI * 1.75); c.stroke();
+    const label = String(level);
+    c.textAlign = 'center'; c.textBaseline = 'middle'; c.lineJoin = 'round';
+    let fs = m.badge * (label.length > 1 ? 0.52 : 0.62);
+    c.font = '900 ' + fs + 'px ' + FONT;
+    const tw = c.measureText(label).width;
+    if (tw > m.badge * 0.68) { fs *= (m.badge * 0.68) / tw; c.font = '900 ' + fs + 'px ' + FONT; }
+    c.fillStyle = 'rgba(74,24,6,0.55)'; c.fillText(label, 0, fs * 0.09);
+    c.lineWidth = Math.max(3, fs * 0.24); c.strokeStyle = '#3a1408'; c.strokeText(label, 0, 0);
+    c.fillStyle = '#fffdf0'; c.fillText(label, 0, 0);
+    c.restore();
+
+    // Progress pips: one pumpkin for each pop needed to finish this level.
+    // Six pips per row, so goals above 6 wrap onto a second row.
+    const gx = m.pad * 2 + m.badge;
+    const gy = m.pad + (innerH - gridH) / 2;
+    for (let i = 0; i < goal; i++) {
+      const col = i % 6, row = Math.floor(i / 6);
+      const cx = gx + col * (m.pip + m.gap) + m.pip / 2;
+      const cy = gy + row * (m.pip + m.gap) + m.pip / 2;
+      if (i < levelProgress) {
+        let bump = 0;
+        if (i === levelProgress - 1 && hudBump > 0) bump = Math.sin(Math.PI * (1 - hudBump)) * 0.8;
+        drawMiniPumpkin(c, cx, cy, m.pip * 1.04, bump);
+      } else {
+        // Empty slot waiting for a pumpkin.
+        c.fillStyle = 'rgba(12,5,34,0.55)';
+        c.beginPath(); c.ellipse(cx, cy, m.pip * 0.4, m.pip * 0.44, 0, 0, TAU); c.fill();
+        c.strokeStyle = 'rgba(196,155,255,0.4)'; c.lineWidth = 2; c.stroke();
+      }
+    }
+    c.restore();
+
+    // Turbo meter, shown just under the plate while Turbo is running.
+    if (turboTimer > 0) drawTurboMeter(c, m, h);
+  }
+
+  // The Turbo Star timer: a little star-and-bolt badge plus a shrinking rainbow bar.
+  function drawTurboMeter(c, m, plateH) {
+    const h2 = clamp(34 * S, 26, 38);
+    const w2 = Math.min(m.pad * 3 + m.badge * 0.7 + m.gridW, W - m.left - 78);
+    const x = m.left, y = m.top + plateH + 7;
+    const t = clamp(turboTimer / TURBO_DURATION, 0, 1);
+    const hurry = turboTimer < 2 ? 0.5 + 0.5 * Math.sin(elapsed * 18) : 0;
+    c.save();
+    c.fillStyle = 'rgba(5,2,16,0.35)'; roundRect(c, x, y + 4, w2, h2, h2 / 2); c.fill();
+    const pg = c.createLinearGradient(0, y, 0, y + h2);
+    pg.addColorStop(0, 'rgba(64,30,124,0.95)'); pg.addColorStop(1, 'rgba(26,11,62,0.95)');
+    fillRoundRect(c, x, y, w2, h2, h2 / 2, pg, hurry > 0.5 ? '#ffffff' : '#ffd447', 2.6 + hurry * 1.2);
+    // Star with a bolt, at the left end of the meter.
+    const ix = x + h2 * 0.62, iy = y + h2 / 2, ir = h2 * 0.34;
+    const sp = 1 + 0.08 * Math.sin(elapsed * 9);
+    starPath(c, ix, iy, 5, ir * 1.34 * sp, ir * 0.6 * sp, Math.sin(elapsed * 4) * 0.14);
+    c.fillStyle = '#ffe14d'; c.fill(); c.strokeStyle = '#5a2508'; c.lineWidth = 2.2; c.lineJoin = 'round'; c.stroke();
+    drawsBolt(c, ix + 0.5, iy, ir * 0.66, 0.12, '#36d6ff', '#0b2c5a');
+    // Rainbow time bar.
+    const bx0 = ix + h2 * 0.56, bw = Math.max(20, w2 - (bx0 - x) - h2 * 0.52), bh = h2 * 0.34, by0 = y + (h2 - bh) / 2;
+    fillRoundRect(c, bx0, by0, bw, bh, bh / 2, 'rgba(10,4,28,0.72)', 'rgba(196,155,255,0.4)', 1.6);
+    if (t > 0.01) {
+      const tg = c.createLinearGradient(bx0, 0, bx0 + bw, 0);
+      tg.addColorStop(0, '#ff4d6d'); tg.addColorStop(0.25, '#ff9a1f'); tg.addColorStop(0.5, '#ffe14d'); tg.addColorStop(0.75, '#58e66f'); tg.addColorStop(1, '#4fc8ff');
+      c.save(); roundRect(c, bx0, by0, bw, bh, bh / 2); c.clip();
+      c.fillStyle = tg; c.fillRect(bx0, by0, bw * t, bh);
+      c.fillStyle = 'rgba(255,255,255,0.35)'; c.fillRect(bx0, by0, bw * t, bh * 0.42);
+      c.restore();
+    }
+    c.restore();
+  }
+
+  // =====================================================================
+  //  PLAYFIELD OBJECTS
+  // =====================================================================
+  function makeFireflies() {
+    const count = Math.round(clamp(W / 150, 5, 11));
+    fireflies = [];
+    for (let i = 0; i < count; i++) {
+      fireflies.push({
+        x: rand(0, W), y: rand(horizon * 0.55, H - 30),
+        phase: rand(0, TAU), speed: rand(0.25, 0.6), radius: rand(1.8, 3.6) * clamp(S, 0.7, 1.15),
+        ax: rand(12, 35), ay: rand(8, 22), t: rand(0, 20),
+      });
+    }
+  }
+  function updateFireflies(dt) {
+    for (const f of fireflies) {
+      f.t += dt * f.speed;
+      f.x += Math.cos(f.t * 0.9 + f.phase) * f.ax * dt + Math.sin(f.t * 0.4) * 4 * dt;
+      f.y += Math.sin(f.t * 1.3 + f.phase) * f.ay * dt;
+      if (f.x < -20) f.x = W + 20; if (f.x > W + 20) f.x = -20;
+      if (f.y < horizon * 0.45) f.y = H - 40; if (f.y > H - 10) f.y = horizon * 0.6;
+    }
+  }
+  function drawFireflies(c) {
+    for (const f of fireflies) {
+      const a = 0.35 + 0.4 * (0.5 + 0.5 * Math.sin(elapsed * 2.3 + f.phase * 3));
+      const g = c.createRadialGradient(f.x, f.y, 0, f.x, f.y, f.radius * 5.5);
+      g.addColorStop(0, 'rgba(255,247,150,' + (a * 0.9) + ')');
+      g.addColorStop(0.35, 'rgba(220,255,130,' + (a * 0.35) + ')');
+      g.addColorStop(1, 'rgba(200,255,130,0)');
+      c.fillStyle = g; c.beginPath(); c.arc(f.x, f.y, f.radius * 5.5, 0, TAU); c.fill();
+      c.fillStyle = 'rgba(255,255,225,' + Math.min(1, a + 0.3) + ')';
+      c.beginPath(); c.arc(f.x, f.y, f.radius * 0.6, 0, TAU); c.fill();
+    }
+  }
+
+  function placePumpkinRandom(p) {
+    const r = p.r, b = pumpkinBounds(r);
+    let best = null, bestScore = -Infinity;
+    for (let i = 0; i < 90; i++) {
+      const x = rand(b.minX, b.maxX), y = rand(b.minY, b.maxY);
+      const dt = Math.hypot(x - player.x, y - player.y);
+      let minOther = 9999;
+      for (const o of pumpkins) { if (o === p) continue; minOther = Math.min(minOther, Math.hypot(x - o.x, y - o.y)); }
+      if (powerup) minOther = Math.min(minOther, Math.hypot(x - powerup.x, y - powerup.y) * 1.25);
+      const nearTruck = dt < 185 * S + r * 0.5;
+      const nearOther = minOther < r * 2.9;
+      let score = Math.min(dt, 520) + Math.min(minOther, 260) * 0.55;
+      if (nearTruck) score -= 2000;
+      if (nearOther) score -= 400;
+      if (!nearTruck && !nearOther) { p.x = x; p.y = y; return; }
+      if (score > bestScore) { bestScore = score; best = { x, y }; }
+    }
+    p.x = best.x; p.y = best.y;
+  }
+
+  function makePumpkin(r, instant) {
+    const p = { x: 0, y: 0, r, phase: rand(0, TAU), anim: instant ? 1 : 0, alive: true };
+    placePumpkinRandom(p);
+    return p;
+  }
+
+  function popPumpkin(index) {
+    const p = pumpkins[index];
+    combo += 1; comboTimer = COMBO_WINDOW;
+    popCount += 1;
+    hudBump = 1;
+    if (popCount === 1) hudAppear = 0;
+    if (combo >= RIFF_MIN_COMBO) { metalPulse = 1; }
+    shake = Math.min(12, 5 + combo * 0.5);
+    player.suspV -= 190; // the truck bounces on its suspension when it crushes a pumpkin
+
+    // ---- level progress: every pop fills one slot, and a full board levels up ----
+    levelProgress += 1;
+    turboSpawnIn -= 1;
+    if (levelProgress >= levelGoal(level)) levelUp();
+
+    // ---- cheerful burst ----
+    const colors = ['#ffd23f', '#ff9f1c', '#ff7a2e', '#ff5fa2', '#b8ff5a', '#ffffff', '#c58bff', '#67f5e4'];
+    const n = Math.round(clamp(28 * S, 20, 38));
+    for (let i = 0; i < n; i++) {
+      const a = rand(0, TAU), sp = rand(130, 520) * (0.82 + S * 0.22);
+      const shape = i % 6 === 0 ? 'star' : i % 6 === 1 ? 'seed' : i % 6 === 2 ? 'strip' : i % 3 === 0 ? 'chunk' : 'dot';
+      const life = rand(0.55, 1.05);
+      particles.push({
+        x: p.x + rand(-p.r * 0.3, p.r * 0.3), y: p.y + rand(-p.r * 0.3, p.r * 0.3),
+        vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - rand(60, 220),
+        rot: rand(0, TAU), vr: rand(-11, 11), size: rand(4.5, 11) * (0.82 + S * 0.2),
+        color: pick(colors), shape, life, maxLife: life, grav: 880,
+      });
+    }
+    // pumpkin seeds and green bits
+    for (let i = 0; i < 7; i++) {
+      const a = rand(-Math.PI, 0), sp = rand(150, 400);
+      particles.push({
+        x: p.x, y: p.y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp,
+        rot: rand(0, TAU), vr: rand(-8, 8), size: rand(3.5, 6) * S,
+        color: i < 5 ? '#fff0c2' : '#8fe35a', shape: 'seed', life: 0.9, maxLife: 0.9, grav: 950,
+      });
+    }
+    rings.push({ x: p.x, y: p.y, r0: p.r * 0.45, r1: p.r * 2.8, life: 0.42, maxLife: 0.42, color: '#ffe45c', width: 8 * S });
+    rings.push({ x: p.x, y: p.y, r0: p.r * 0.25, r1: p.r * 3.6, life: 0.58, maxLife: 0.58, color: '#ff7fb8', width: 5 * S });
+
+    // ---- swap in a fresh pumpkin at a new random spot right away ----
+    pumpkins.splice(index, 1);
+    pumpkins.push(makePumpkin(p.r, false));
+
+    Sound.pop(combo);
+  }
+
+  // ---------------------------------------------------------------------
+  //  LEVELS, TRUCK UPGRADES AND THE TURBO STAR
+  // ---------------------------------------------------------------------
+  function spawnConfetti() {
+    const colors = ['#ffd23f', '#ff9f1c', '#ff5fa2', '#b8ff5a', '#67f5e4', '#c58bff', '#ffffff', '#ff6b6b'];
+    const n = Math.round(clamp(W / 12, 46, 90));
+    for (let i = 0; i < n; i++) {
+      const life = rand(1.5, 2.7);
+      particles.push({
+        x: rand(0, W), y: rand(-H * 0.25, H * 0.22),
+        vx: rand(-150, 150), vy: rand(20, 200),
+        rot: rand(0, TAU), vr: rand(-8, 8), size: rand(5, 10.5) * (0.8 + S * 0.2),
+        color: pick(colors), shape: i % 3 === 0 ? 'star' : i % 3 === 1 ? 'strip' : 'dot',
+        life, maxLife: life, grav: 190,
+      });
+    }
+  }
+
+  // A full board levels up: confetti, a banner, a fanfare, a new world every level
+  // and a new truck upgrade for each of the first five level-ups. Play carries on.
+  function levelUp() {
+    const prevTier = levelTier(level), prevWorld = worldForLevel(level);
+    level += 1;
+    levelProgress = 0;
+    levelPulse = 1;
+    hudBump = 0;
+    const tier = levelTier(level), world = worldForLevel(level);
+    // A level with a new truck names the upgrade; after that, name the new world.
+    const sub = tier > prevTier ? TIER_UNLOCKS[mode][tier] : THEMES[world].name.toUpperCase() + '!';
+    banner = { kind: 'level', title: 'LEVEL ' + level + '!', sub, t: 0, dur: 2.7 };
+    player.suspV -= 220;
+    spawnConfetti();
+    if (world !== prevWorld) buildBackground();
+    Sound.levelUp();
+  }
+
+  // The Turbo Star pops onto the lawn away from the truck, then waits to be collected.
+  function spawnPowerup() {
+    const r = powerupRadius(), b = pumpkinBounds(r);
+    let best = { x: (b.minX + b.maxX) / 2, y: (b.minY + b.maxY) / 2 }, bestScore = -Infinity;
+    for (let i = 0; i < 90; i++) {
+      const x = rand(b.minX, b.maxX), y = rand(b.minY, b.maxY);
+      const dt = Math.hypot(x - player.x, y - player.y);
+      let minOther = 9999;
+      for (const o of pumpkins) minOther = Math.min(minOther, Math.hypot(x - o.x, y - o.y));
+      const nearTruck = dt < 190 * S + r * 0.5;
+      const nearOther = minOther < r * 2.6;
+      let score = Math.min(dt, 520) + Math.min(minOther, 260) * 0.55;
+      if (nearTruck) score -= 2000;
+      if (nearOther) score -= 400;
+      if (!nearTruck && !nearOther) { best = { x, y }; break; }
+      if (score > bestScore) { bestScore = score; best = { x, y }; }
+    }
+    powerup = { x: best.x, y: best.y, r, phase: rand(0, TAU), anim: 0 };
+    Sound.starAppear();
+  }
+
+  // Roll over the Turbo Star: 8 seconds of faster, wider, rainbow smashing.
+  function collectPowerup() {
+    const p = powerup;
+    powerup = null;
+    starsCollected += 1;
+    turboTimer = TURBO_DURATION;
+    turboSpawnIn = 4;
+    turboTrailTimer = 0;
+    shake = Math.min(12, 7 + combo * 0.3);
+    player.suspV -= 210;
+    const colors = ['#ff4d6d', '#ff9a1f', '#ffe14d', '#58e66f', '#3fc6ff', '#a97bff', '#ffffff'];
+    const n = Math.round(clamp(34 * S, 24, 44));
+    for (let i = 0; i < n; i++) {
+      const a = rand(0, TAU), sp = rand(150, 560) * (0.82 + S * 0.22), life = rand(0.6, 1.15);
+      particles.push({
+        x: p.x + rand(-p.r * 0.3, p.r * 0.3), y: p.y + rand(-p.r * 0.3, p.r * 0.3),
+        vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - rand(40, 180),
+        rot: rand(0, TAU), vr: rand(-10, 10), size: rand(5, 11) * (0.82 + S * 0.2),
+        color: pick(colors), shape: i % 2 === 0 ? 'star' : (i % 5 === 0 ? 'strip' : 'dot'),
+        life, maxLife: life, grav: 520,
+      });
+    }
+    rings.push({ x: p.x, y: p.y, r0: p.r * 0.4, r1: p.r * 3.4, life: 0.5, maxLife: 0.5, color: '#fff6a8', width: 9 * S });
+    rings.push({ x: p.x, y: p.y, r0: p.r * 0.2, r1: p.r * 4.4, life: 0.68, maxLife: 0.68, color: '#ff7fd0', width: 6 * S });
+    rings.push({ x: p.x, y: p.y, r0: p.r * 0.1, r1: p.r * 5.2, life: 0.8, maxLife: 0.8, color: '#70e8ff', width: 4 * S });
+    banner = { kind: 'turbo', title: 'TURBO!', sub: 'SMASH EVERYTHING!', t: 0, dur: 1.9 };
+    Sound.turbo();
+  }
+
+  // A big golden star with a cyan bolt, bobbing on the lawn until it is grabbed.
+  function drawPowerup(c, p, time) {
+    const t = clamp(p.anim, 0, 1);
+    const sc = Math.max(0.01, easeOutBack(t));
+    const alpha = clamp(t * 2.5, 0, 1);
+    const bob = Math.sin(time * 2.6 + p.phase) * p.r * 0.12;
+    const x = p.x, y = p.y + bob, r = p.r;
+    c.save();
+    c.globalAlpha = alpha;
+    // Ground shadow and pulsing halo.
+    c.fillStyle = 'rgba(9,3,24,0.4)';
+    c.beginPath(); c.ellipse(p.x, p.y + r * 1.1, r * 0.8, r * 0.22, 0, 0, TAU); c.fill();
+    const pulse = 0.86 + 0.14 * Math.sin(time * 5 + p.phase);
+    const halo = c.createRadialGradient(x, y, r * 0.2, x, y, r * 2.5 * pulse);
+    halo.addColorStop(0, 'rgba(255,236,120,0.75)');
+    halo.addColorStop(0.4, 'rgba(255,170,60,0.32)');
+    halo.addColorStop(0.75, 'rgba(255,110,190,0.12)');
+    halo.addColorStop(1, 'rgba(255,110,190,0)');
+    c.fillStyle = halo; c.beginPath(); c.arc(x, y, r * 2.5 * pulse, 0, TAU); c.fill();
+    // Little sparkles circling the star.
+    const sparkCols = ['#ffe14d', '#ff8fd0', '#7af0ff', '#b8ff5a', '#ffffff'];
+    for (let i = 0; i < 5; i++) {
+      const a = time * 2.4 + i * TAU / 5 + p.phase;
+      const rr = r * (1.6 + 0.14 * Math.sin(time * 6 + i * 1.7));
+      c.fillStyle = sparkCols[i];
+      starPath(c, x + Math.cos(a) * rr, y + Math.sin(a) * rr * 0.72, 4, r * 0.19, r * 0.08, a); c.fill();
+    }
+    c.save();
+    c.translate(x, y); c.scale(sc, sc); c.rotate(Math.sin(time * 1.8 + p.phase) * 0.22);
+    // Chunky golden star.
+    starPath(c, 0, 0, 5, r * 1.16, r * 0.56, 0);
+    c.lineJoin = 'round';
+    c.strokeStyle = '#3a1408'; c.lineWidth = Math.max(5, r * 0.24); c.stroke();
+    const sg = c.createLinearGradient(-r, -r, r, r);
+    sg.addColorStop(0, '#fffbd0'); sg.addColorStop(0.45, '#ffd23f'); sg.addColorStop(1, '#ff8a1f');
+    c.fillStyle = sg; c.fill();
+    starPath(c, 0, 0, 5, r * 0.9, r * 0.45, 0);
+    c.strokeStyle = 'rgba(255,255,255,0.55)'; c.lineWidth = Math.max(2, r * 0.08); c.stroke();
+    // Cyan lightning bolt in the middle.
+    drawsBolt(c, 0, 0, r * 0.58, 0.12, '#5cf0ff', '#0b3a6a');
+    c.restore();
+    c.restore();
+  }
+
+  // Big centered banner for level-ups and the Turbo Star.
+  function drawBanner(c) {
+    if (!banner) return;
+    const b = banner;
+    const inT = clamp(b.t / 0.28, 0, 1);
+    const outT = clamp((b.dur - b.t) / 0.35, 0, 1);
+    const alpha = Math.min(inT, outT);
+    if (alpha <= 0.01) return;
+    const isLevel = b.kind === 'level';
+    const scale = 0.55 + 0.45 * easeOutBack(inT) + Math.sin(b.t * 9) * (isLevel ? 0.02 : 0.012);
+    const cx = W / 2, cy = clamp(H * 0.36, 104, 330);
+    let fs = clamp(W * (isLevel ? 0.105 : 0.088), 38, isLevel ? 96 : 76);
+    c.save();
+    c.translate(cx, cy); c.scale(scale, scale);
+    c.globalAlpha = alpha;
+    c.textAlign = 'center'; c.textBaseline = 'middle'; c.lineJoin = 'round'; c.miterLimit = 2;
+    c.font = '900 ' + fs + 'px ' + FONT;
+    let tw = c.measureText(b.title).width;
+    if (tw > W * 0.86) { fs *= (W * 0.86) / tw; c.font = '900 ' + fs + 'px ' + FONT; tw = c.measureText(b.title).width; }
+    const subFs = clamp(fs * 0.44, 18, 40);
+    c.font = '900 ' + subFs + 'px ' + FONT;
+    const sw = c.measureText(b.sub).width;
+    const swFit = Math.min(1, (W * 0.84) / sw);
+    // Soft dark ribbon behind both lines.
+    const ribbonW = Math.max(tw, sw * swFit) + fs * 0.8;
+    const subY = fs * 0.7;
+    c.fillStyle = 'rgba(12,4,38,0.55)';
+    c.beginPath(); c.ellipse(0, fs * 0.34, ribbonW * 0.64, fs * 0.98 + subFs * 0.62, 0, 0, TAU); c.fill();
+    // Subtitle.
+    c.save();
+    c.translate(0, subY); c.scale(swFit, swFit);
+    c.font = '900 ' + subFs + 'px ' + FONT;
+    c.fillStyle = 'rgba(12,4,38,0.65)'; c.fillText(b.sub, subFs * 0.045, subFs * 0.13);
+    c.lineWidth = subFs * 0.24; c.strokeStyle = '#2a0b52'; c.strokeText(b.sub, 0, 0);
+    const subGrad = c.createLinearGradient(0, -subFs * 0.5, 0, subFs * 0.5);
+    if (isLevel) { subGrad.addColorStop(0, '#ffffff'); subGrad.addColorStop(0.5, '#ffeab0'); subGrad.addColorStop(1, '#ffc24a'); }
+    else { subGrad.addColorStop(0, '#ffffff'); subGrad.addColorStop(0.5, '#c8f6ff'); subGrad.addColorStop(1, '#ff9ee0'); }
+    c.fillStyle = subGrad; c.fillText(b.sub, 0, 0);
+    c.restore();
+    // Title.
+    c.fillStyle = 'rgba(12,4,38,0.62)'; c.fillText(b.title, fs * 0.045, fs * 0.1);
+    c.font = '900 ' + fs + 'px ' + FONT;
+    c.lineWidth = fs * 0.2; c.strokeStyle = '#260b4d'; c.strokeText(b.title, 0, 0);
+    const tg = c.createLinearGradient(0, -fs * 0.5, 0, fs * 0.5);
+    if (isLevel) { tg.addColorStop(0, '#fffde0'); tg.addColorStop(0.45, '#ffd84a'); tg.addColorStop(1, '#ff7a1f'); }
+    else { tg.addColorStop(0, '#ffffff'); tg.addColorStop(0.45, '#7af0ff'); tg.addColorStop(1, '#c46bff'); }
+    c.fillStyle = tg; c.fillText(b.title, 0, 0);
+    c.lineWidth = Math.max(2, fs * 0.03); c.strokeStyle = 'rgba(255,255,255,0.55)'; c.strokeText(b.title, 0, 0);
+    // Little stars either side of a level-up title.
+    if (isLevel) {
+      for (const side of [-1, 1]) {
+        const r = fs * 0.3, sx = side * (tw / 2 + fs * 0.5), sy = side * Math.sin(b.t * 7) * fs * 0.08;
+        starPath(c, sx, sy, 5, r * 1.2, r * 0.52, b.t * 2 * side);
+        c.fillStyle = side < 0 ? '#ffe14d' : '#7af0ff'; c.fill();
+        c.strokeStyle = '#260b4d'; c.lineWidth = Math.max(3, fs * 0.05); c.stroke();
+      }
+    }
+    c.restore();
+  }
+
+  function updateParticles(dt) {
+    for (let i = particles.length - 1; i >= 0; i--) {
+      const p = particles[i];
+      p.life -= dt;
+      if (p.life <= 0) { particles.splice(i, 1); continue; }
+      p.vy += p.grav * dt;
+      p.vx *= Math.exp(-1.1 * dt); p.vy *= Math.exp(-0.25 * dt);
+      p.x += p.vx * dt; p.y += p.vy * dt; p.rot += p.vr * dt;
+      // little bounce on the ground
+      if (p.y > H - 8 && p.vy > 0) { p.y = H - 8; p.vy *= -0.35; p.vx *= 0.65; p.vr *= 0.5; }
+      if (p.x < -30) p.x = -30; if (p.x > W + 30) p.x = W + 30;
+    }
+    for (let i = rings.length - 1; i >= 0; i--) {
+      rings[i].life -= dt; if (rings[i].life <= 0) rings.splice(i, 1);
+    }
+    for (let i = puffs.length - 1; i >= 0; i--) {
+      const f = puffs[i];
+      f.life -= dt; if (f.life <= 0) { puffs.splice(i, 1); continue; }
+      f.x += f.vx * dt; f.y += f.vy * dt; f.vx *= Math.exp(-1.2 * dt); f.vy *= Math.exp(-0.7 * dt);
+    }
+  }
+
+  function drawMetalBadge(c, now) {
+    if (metalAlpha < 0.02) return;
+    const s = S;
+    const bx = clamp(player.x, 100 * s, W - 100 * s);
+    const by = Math.max(74, player.y - 152 * s);
+    c.save();
+    c.globalAlpha = clamp(metalAlpha, 0, 1);
+    c.translate(bx, by);
+    const sc = 1 + metalPulse * 0.18 + Math.sin(now * 19) * metalPulse * 0.05;
+    c.scale(sc, sc); c.rotate(Math.sin(now * 9) * 0.045 * (0.3 + metalPulse));
+    const fs = 40 * s;
+    c.font = '900 ' + fs + 'px ' + FONT; c.textAlign = 'center'; c.textBaseline = 'middle'; c.lineJoin = 'round';
+    const label = 'METAL!';
+    const tw = c.measureText(label).width;
+    // Two lightning bolts
+    for (const side of [-1, 1]) {
+      drawsBolt(c, side * (tw / 2 + fs * 0.62), Math.sin(now * 12 + side) * 2, fs * 0.62, side * 0.28, side < 0 ? '#ffe14d' : '#70f8ff', '#241040');
+    }
+    c.fillStyle = 'rgba(12,4,38,0.6)'; c.fillText(label, fs * 0.05, fs * 0.12);
+    c.lineWidth = fs * 0.2; c.strokeStyle = '#260b4d'; c.strokeText(label, 0, 0);
+    const g = c.createLinearGradient(0, -fs * 0.5, 0, fs * 0.5);
+    g.addColorStop(0, '#fffbd0'); g.addColorStop(0.45, '#ffd23f'); g.addColorStop(1, '#ff6b2e');
+    c.fillStyle = g; c.fillText(label, 0, 0);
+    c.lineWidth = fs * 0.03; c.strokeStyle = 'rgba(255,255,255,0.55)'; c.strokeText(label, 0, 0);
+    c.restore();
+  }
+
+  function drawGame(now) {
+    const sx = shake > 0.05 ? Math.sin(elapsed * 83) * shake : 0;
+    const sy = shake > 0.05 ? Math.cos(elapsed * 67) * shake : 0;
+    ctx.save();
+    ctx.translate(sx, sy);
+
+    // Fireflies drift across the lawn and horizon.
+    drawFireflies(ctx);
+
+    // Pumpkins (with pop-in bounce and glow).
+    for (const p of pumpkins) {
+      const t = clamp(p.anim, 0, 1);
+      const sc = t >= 1 ? 1 : easeOutBack(t);
+      drawPumpkin(ctx, p.x, p.y, p.r, elapsed, { phase: p.phase, scale: Math.max(0.01, sc), alpha: clamp(t * 2.5, 0, 1) });
+    }
+
+    // The Turbo Star waits on the lawn until the truck rolls over it.
+    if (powerup) drawPowerup(ctx, powerup, elapsed);
+
+    // Pop rings sit behind the truck, particles and smoke in front of it.
+    for (const r of rings) {
+      const t = 1 - r.life / r.maxLife;
+      ctx.save(); ctx.globalAlpha = (1 - t) * 0.8; ctx.strokeStyle = r.color; ctx.lineWidth = Math.max(1.5, r.width * (1 - t));
+      ctx.beginPath(); ctx.arc(r.x, r.y, lerp(r.r0, r.r1, easeOutCubic(t)), 0, TAU); ctx.stroke(); ctx.restore();
+    }
+    for (const p of puffs) {
+      const a = clamp(p.life / p.maxLife, 0, 1);
+      const rr = p.r + (1 - a) * p.grow;
+      const g = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, rr);
+      g.addColorStop(0, 'rgba(' + p.rgb + ',' + (a * 0.42) + ')');
+      g.addColorStop(1, 'rgba(' + p.rgb + ',0)');
+      ctx.fillStyle = g; ctx.beginPath(); ctx.arc(p.x, p.y, rr, 0, TAU); ctx.fill();
+    }
+
+    // Truck bounce values
+    const frac = (player.idleTime % BEAT_PERIOD) / BEAT_PERIOD;
+    const idleLift = (0.5 - 0.5 * Math.cos(TAU * frac)) * 13 * player.idleBlend;
+    const idleSquash = (0.5 - 0.5 * Math.cos(TAU * frac)) * 0.06 * player.idleBlend;
+    const speedNorm = clamp(Math.hypot(player.vx, player.vy) / 420, 0, 1);
+    const rumble = Math.sin(elapsed * 23) * 1.3 * speedNorm + Math.sin(elapsed * 31 + 1.3) * 0.8 * speedNorm;
+    const bounce = clamp(idleLift + player.susp + rumble, -32, 24);
+
+    const tierNow = levelTier(level), turboNow = turboTimer > 0;
+    if (mode === 'snake') {
+      // Snake: the head leads and the body follows its trail. A pop makes it chomp.
+      const headY = player.y + Math.sin(elapsed * 3.4) * 1.6 * S + clamp(player.susp, -26, 14) * 0.75 * S;
+      const pts = snakeBodyPoints(24 * S, snakeSegments(), { x: player.x, y: headY });
+      drawSnake(ctx, pts, S, elapsed, { tier: tierNow, turbo: turboNow, facing: player.facing, moving: speedNorm });
+    } else {
+      drawTruck(ctx, player.x, player.y, S, player.facing, elapsed, {
+        spin: player.spin, bounce, tilt: player.tilt, tireSquash: idleSquash, moving: speedNorm,
+        tier: tierNow, turbo: turboNow,
+      });
+    }
+
+    // Cheerful pop bits in front of everything in the playfield.
+    for (const p of particles) {
+      const a = clamp(p.life / (p.maxLife * 0.45), 0, 1);
+      ctx.save(); ctx.globalAlpha = a; ctx.translate(p.x, p.y); ctx.rotate(p.rot); ctx.fillStyle = p.color;
+      const s = p.size;
+      if (p.shape === 'star') { starPath(ctx, 0, 0, 5, s * 1.15, s * 0.48, 0); ctx.fill(); }
+      else if (p.shape === 'seed') { ctx.beginPath(); ctx.ellipse(0, 0, s * 0.55, s * 1.0, 0, 0, TAU); ctx.fill(); ctx.strokeStyle = 'rgba(100,55,20,0.4)'; ctx.lineWidth = 1.2; ctx.stroke(); }
+      else if (p.shape === 'strip') fillRoundRect(ctx, -s * 1.1, -s * 0.32, s * 2.2, s * 0.64, s * 0.3, p.color);
+      else if (p.shape === 'chunk') { ctx.beginPath(); ctx.moveTo(-s * 0.8, -s * 0.5); ctx.lineTo(s * 0.75, -s * 0.7); ctx.lineTo(s * 0.9, s * 0.55); ctx.lineTo(-s * 0.6, s * 0.72); ctx.closePath(); ctx.fill(); }
+      else { ctx.beginPath(); ctx.arc(0, 0, s * 0.6, 0, TAU); ctx.fill(); }
+      ctx.restore();
+    }
+
+    // Chase target ring
+    if (pointer.ringAlpha > 0.02) {
+      const tb = playerBounds();
+      const rx = clamp(pointer.x, tb.minX, tb.maxX), ry = clamp(pointer.y, tb.minY, tb.maxY);
+      ctx.save();
+      ctx.globalAlpha = pointer.ringAlpha * 0.8;
+      ctx.translate(rx, ry);
+      const rr = 20 + Math.sin(elapsed * 8) * 2.5;
+      ctx.strokeStyle = '#ffe14d'; ctx.lineWidth = 4.5; ctx.lineCap = 'round';
+      ctx.setLineDash([10, 9]); ctx.lineDashOffset = -elapsed * 30;
+      ctx.beginPath(); ctx.arc(0, 0, rr, 0, TAU); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#fff7ce';
+      ctx.beginPath(); ctx.arc(0, 0, 5, 0, TAU); ctx.fill();
+      ctx.restore();
+    }
+
+    drawMetalBadge(ctx, now);
+    ctx.restore(); // end screen shake
+
+    drawBanner(ctx);
+    drawHUD(ctx);
+    drawSoundButton(ctx);
+  }
+
+  // =====================================================================
+  //  GAME LOGIC
+  // =====================================================================
+  function startGame() {
+    if (gameState === 'playing') return;
+    gameState = 'playing';
+    popCount = 0; combo = 0; comboTimer = 0; hudBump = 0; hudAppear = 0; metalPulse = 0; metalAlpha = 0; shake = 0;
+    pumpkins = []; particles = []; rings = []; puffs = [];
+    level = 1; levelProgress = 0; levelPulse = 0; banner = null;
+    powerup = null; turboTimer = 0; turboSpawnIn = 3; turboTrailTimer = 0; starsCollected = 0;
+
+    const b = playerBounds();
+    player.x = clamp(W * 0.5, b.minX, b.maxX);
+    player.y = clamp(playTop + (H - playTop) * 0.58, b.minY, b.maxY);
+    player.vx = 0; player.vy = 0; player.facing = 1; player.spin = 0; player.tilt = 0;
+    player.idleTime = 0; player.idleBlend = 1; player.susp = 0; player.suspV = 0; player.smokeTimer = 0;
+    if (mode === 'snake') resetSnakeTrail();
+
+    // The character waits for the player to move; the title tap should not send it racing.
+    pointer.x = player.x; pointer.y = player.y; pointer.active = false; pointer.ringAlpha = 0; pointer.lastMove = -10;
+
+    // Redraw the background so the moon sits in its gameplay spot (upper right).
+    buildBackground();
+    const r = pumpkinRadius();
+    for (let i = 0; i < MIN_PUMPKINS; i++) pumpkins.push(makePumpkin(r, true));
+    for (const p of pumpkins) { p.anim = 1.001; }
+    Sound.intro();
+  }
+
+  function update(dt) {
+    elapsed += dt;
+    updateFireflies(dt);
+    soundBump = Math.max(0, soundBump - dt * 5);
+    modePulse = Math.max(0, modePulse - dt * 4);
+    if (gameState === 'title') {
+      titleTime += dt;
+      return;
+    }
+
+    // ---- combo and HUD timers ----
+    if (comboTimer > 0) {
+      comboTimer -= dt;
+      if (comboTimer <= 0) { comboTimer = 0; combo = 0; }
+    }
+    hudBump = Math.max(0, hudBump - dt * 3.1);
+    hudAppear = Math.min(1, hudAppear + dt / 0.34);
+    metalPulse = Math.max(0, metalPulse - dt * 2.8);
+    metalAlpha += (((combo >= RIFF_MIN_COMBO && comboTimer > 0) ? 1 : 0) - metalAlpha) * Math.min(1, dt * 10);
+    shake *= Math.exp(-dt * 9); if (shake < 0.03) shake = 0;
+    levelPulse = Math.max(0, levelPulse - dt * 1.35);
+    if (banner) { banner.t += dt; if (banner.t >= banner.dur) banner = null; }
+
+    // ---- smooth finger chase (extra quick and springy while Turbo is on) ----
+    const b = playerBounds();
+    const tx = clamp(pointer.x, b.minX, b.maxX), ty = clamp(pointer.y, b.minY, b.maxY);
+    const turboOn = turboTimer > 0;
+    const snakeMode = mode === 'snake';
+    const springK = snakeMode ? (turboOn ? 88 : 64) : (turboOn ? 80 : 58);
+    const damp = snakeMode ? (turboOn ? 15.4 : 13.6) : (turboOn ? 14.4 : 13.2);
+    player.vx += ((tx - player.x) * springK - player.vx * damp) * dt;
+    player.vy += ((ty - player.y) * springK - player.vy * damp) * dt;
+    const maxSpeed = Math.max(980, Math.min(W, H) * 1.7) * (turboOn ? 1.35 : 1);
+    let sp = Math.hypot(player.vx, player.vy);
+    if (sp > maxSpeed) { player.vx *= maxSpeed / sp; player.vy *= maxSpeed / sp; sp = maxSpeed; }
+    player.x += player.vx * dt; player.y += player.vy * dt;
+    if (player.x < b.minX) { player.x = b.minX; if (player.vx < 0) player.vx = 0; }
+    if (player.x > b.maxX) { player.x = b.maxX; if (player.vx > 0) player.vx = 0; }
+    if (player.y < b.minY) { player.y = b.minY; if (player.vy < 0) player.vy = 0; }
+    if (player.y > b.maxY) { player.y = b.maxY; if (player.vy > 0) player.vy = 0; }
+
+    // ---- Snake: drop trail points behind the head so the body can follow it ----
+    if (snakeMode) {
+      const lastPt = snakeTrail[0] || player;
+      const ddx = player.x - lastPt.x, ddy = player.y - lastPt.y, dd = Math.hypot(ddx, ddy);
+      const stepLen = 6 * S;
+      if (dd > stepLen) {
+        const nSteps = Math.min(24, Math.floor(dd / stepLen));
+        // Unshift oldest first, so the newest point (the head) ends up at the front.
+        for (let i = 1; i <= nSteps; i++) snakeTrail.unshift({ x: lastPt.x + ddx * i / nSteps, y: lastPt.y + ddy * i / nSteps });
+        while (snakeTrail.length > 150) snakeTrail.pop();
+      }
+    }
+
+    // ---- Turbo Star pickup, countdown and rainbow trail ----
+    if (turboTimer > 0) {
+      turboTimer = Math.max(0, turboTimer - dt);
+      turboTrailTimer -= dt;
+      if (turboTrailTimer <= 0) {
+        turboTrailTimer = 0.035;
+        const rb = ['255,80,120', '255,170,40', '255,235,80', '90,235,130', '80,200,255', '175,120,255'];
+        puffs.push({
+          x: player.x - player.facing * rand(10, 90) * S + rand(-26, 26) * S, y: player.y + rand(-70, 30) * S,
+          vx: -player.vx * 0.1 + rand(-25, 25), vy: rand(-40, 15),
+          r: rand(8, 13) * S, grow: rand(16, 26) * S, life: 0.55, maxLife: 0.55, rgb: pick(rb),
+        });
+      }
+    }
+    if (powerup) {
+      powerup.anim = Math.min(1, powerup.anim + dt / 0.42);
+      // Generous grab test against the whole player footprint, so a star near any
+      // edge of the lawn can always be reached by moving against it.
+      const reachX = (snakeMode ? 96 : TRUCK.halfW + 30) * S;
+      const reachY = (snakeMode ? 52 : 76) * S;
+      const fdx = Math.max(0, Math.abs(powerup.x - player.x) - reachX);
+      const fdy = Math.max(0, Math.abs(powerup.y - player.y) - reachY);
+      if (powerup.anim > 0.3 && Math.hypot(fdx, fdy) < (snakeMode ? 40 : 46) * S + powerup.r) collectPowerup();
+    } else if (turboTimer <= 0 && turboSpawnIn <= 0) {
+      spawnPowerup();
+    }
+
+    // Face the way we are rolling (with a little hysteresis so it does not flicker).
+    if (player.vx > 48) { if (player.facing !== 1) { player.facing = 1; player.tilt *= 0.5; } }
+    else if (player.vx < -48) { if (player.facing !== -1) { player.facing = -1; player.tilt *= 0.5; } }
+    player.spin += (sp / (TRUCK.wheelR * S)) * Math.sign(player.vx * player.facing || 1) * dt;
+
+    // Forward lean when moving fast.
+    const targetTilt = clamp(player.vx / maxSpeed, -1, 1) * 0.095 * player.facing;
+    player.tilt += (targetTilt - player.tilt) * Math.min(1, dt * 9);
+
+    // Suspension spring gets a kick whenever a pumpkin pops.
+    player.suspV += (-player.susp * 150 - player.suspV * 11.5) * dt;
+    player.susp = clamp(player.susp + player.suspV * dt, -30, 20);
+
+    // ---- idle detection, bounce and soft drum taps ----
+    const distToTarget = Math.hypot(tx - player.x, ty - player.y);
+    const idleNow = sp < 34 && distToTarget < 60;
+    if (idleNow) {
+      const prev = player.idleTime;
+      player.idleTime += dt;
+      const prevBeat = Math.floor((prev + 1e-6) / BEAT_PERIOD), nowBeat = Math.floor(player.idleTime / BEAT_PERIOD);
+      if (nowBeat > prevBeat && player.idleTime > 0.42) Sound.softTap(nowBeat - 1);
+    } else {
+      player.idleTime = 0;
+    }
+    player.idleBlend += ((idleNow ? 1 : 0) - player.idleBlend) * Math.min(1, dt * 10);
+
+    // ---- smoke from the stacks and dust from the tires (truck only) ----
+    if (!snakeMode) {
+      player.smokeTimer -= dt;
+      if (sp > 150 && player.smokeTimer <= 0) {
+        player.smokeTimer = clamp(0.085 - sp / 16000, 0.03, 0.08);
+        const ex = player.x + player.facing * -60 * S, ey = player.y + (-126 - clamp(player.susp + player.idleTime * 0, -30, 24)) * S;
+        puffs.push({ x: ex, y: ey, vx: -player.facing * rand(25, 70) + player.vx * 0.1, vy: rand(-75, -35), r: rand(4, 7) * S, grow: rand(13, 22) * S, life: 0.55, maxLife: 0.55, rgb: '188,166,235' });
+        if (sp > 300 && Math.random() < 0.7) {
+          const dx = player.x - player.facing * 78 * S + rand(-12, 12) * S, dy = player.y + 86 * S;
+          puffs.push({ x: dx, y: dy, vx: -player.facing * rand(40, 130), vy: rand(-55, -15), r: rand(6, 10) * S, grow: rand(15, 25) * S, life: 0.5, maxLife: 0.5, rgb: '156,124,215' });
+        }
+      }
+    }
+
+    // ---- pumpkins: grow in, then check contact ----
+    // Trucks pop with either tire or the underbody; the snake pops with its
+    // skull and open mouth.
+    const rearX = player.x + player.facing * -TRUCK.wheelX * S, frontX = player.x + player.facing * TRUCK.wheelX * S;
+    const wheelYw = player.y + TRUCK.wheelY * S;
+    for (let i = pumpkins.length - 1; i >= 0; i--) {
+      const p = pumpkins[i];
+      p.anim = Math.min(1, p.anim + dt / 0.42);
+      if (p.anim < 0.55) continue;
+      const reach = turboTimer > 0 ? TURBO_CRUSH_MULT : 1;
+      let hit = false;
+      if (snakeMode) {
+        const bite = (34 * S + p.r * 0.72) * reach;
+        const mouthX = player.x + player.facing * 24 * S, mouthY = player.y + 9 * S;
+        if (Math.hypot(player.x - p.x, player.y + 6 * S - p.y) < bite) hit = true;
+        else if (Math.hypot(mouthX - p.x, mouthY - p.y) < bite + 5 * S) hit = true;
+      } else {
+        const wheelReach = (TRUCK.wheelR * S * 0.86 + p.r * 0.66) * reach;
+        const underReach = (62 * S + p.r * 0.52) * reach;
+        if (Math.hypot(rearX - p.x, wheelYw - p.y) < wheelReach) hit = true;
+        else if (Math.hypot(frontX - p.x, wheelYw - p.y) < wheelReach) hit = true;
+        else if (Math.hypot(player.x - p.x, wheelYw - p.y) < underReach) hit = true;
+      }
+      if (hit) popPumpkin(i);
+    }
+
+    updateParticles(dt);
+
+    // Chase ring fades when the finger lifts or the mouse rests.
+    const ringTarget = pointer.active && (pointer.type === 'mouse' ? (elapsed - pointer.lastMove < 1.2) : pointer.down) ? 1 : 0;
+    pointer.ringAlpha += (ringTarget - pointer.ringAlpha) * Math.min(1, dt * 11);
+  }
+
+  // =====================================================================
+  //  INPUT
+  // =====================================================================
+  function eventPos(e) {
+    const r = canvas.getBoundingClientRect();
+    return { x: e.clientX - r.left, y: e.clientY - r.top };
+  }
+  function setTargetFromEvent(e) {
+    const p = eventPos(e);
+    // The truck drives on the graveyard lawn, not in the sky strip at the top.
+    // The sound button lives up there, so reaching for it never moves the truck,
+    // and a finger sliding off the top of the lawn keeps the last good target.
+    if (p.y < playTop - 12) return;
+    if (hitSoundButton(p.x, p.y)) return;
+    pointer.x = clamp(p.x, 0, W); pointer.y = clamp(p.y, 0, H);
+    pointer.lastMove = elapsed; pointer.active = true;
+  }
+
+  function toggleSound() {
+    soundOn = !soundOn;
+    soundBump = 1;
+    Sound.setEnabled(soundOn);
+    if (soundOn) Sound.toggleOnChime();
+    try { localStorage.setItem('beebe-boys-sound', soundOn ? 'on' : 'off'); } catch (e) { /* ignore */ }
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    Sound.unlock();
+    const p = eventPos(e);
+
+    // Sound button wins over every other action, including "tap anywhere to start".
+    if (hitSoundButton(p.x, p.y)) { toggleSound(); return; }
+
+    if (gameState === 'title') {
+      // The TRUCK / SNAKE buttons choose a character; any other tap starts the game.
+      const pickMode = hitModeButton(p.x, p.y);
+      if (pickMode) {
+        if (pickMode !== mode) selectMode(pickMode);
+        else { modePulse = 1; Sound.pick(); }
+        return;
+      }
+      // Keep the touch's pointer id so a finger that stays down can drag straight away.
+      if (e.pointerType !== 'mouse') pointer.pointerId = e.pointerId;
+      pointer.type = e.pointerType || 'mouse';
+      pointer.down = true;
+      startGame();
+      try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
+      return;
+    }
+
+    if (e.pointerType === 'mouse') {
+      pointer.type = 'mouse'; pointer.down = true;
+      setTargetFromEvent(e);
+    } else {
+      // One finger drives. Extra touches (like a resting palm) are ignored.
+      if (pointer.pointerId !== null && pointer.pointerId !== e.pointerId) return;
+      pointer.pointerId = e.pointerId; pointer.type = e.pointerType || 'touch'; pointer.down = true;
+      setTargetFromEvent(e);
+      try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
+    }
+  });
+
+  function releasePointer(e) {
+    if (e.pointerType === 'mouse') {
+      pointer.down = false;
+      return;
+    }
+    if (e.pointerId !== pointer.pointerId) return;
+    pointer.down = false; pointer.active = false; pointer.pointerId = null;
+    try { canvas.releasePointerCapture(e.pointerId); } catch (err) {}
+  }
+  canvas.addEventListener('pointerup', releasePointer);
+  canvas.addEventListener('pointercancel', releasePointer);
+  canvas.addEventListener('lostpointercapture', (e) => { if (e.pointerId === pointer.pointerId) { pointer.down = false; pointer.active = false; pointer.pointerId = null; } });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (gameState !== 'playing') return;
+    if (e.pointerType === 'mouse') setTargetFromEvent(e);
+    else if (pointer.down && e.pointerId === pointer.pointerId) setTargetFromEvent(e);
+  });
+
+  canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+  window.addEventListener('blur', () => { pointer.down = false; pointer.active = false; pointer.pointerId = null; });
+  // Wake the sound again when the player comes back to the page.
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') Sound.wake(); });
+  // Some older phones only fire touch events for the first tap.
+  window.addEventListener('touchend', () => { Sound.unlock(); }, { passive: true });
+
+  // Optional keyboard niceties: Enter/Space starts, M toggles sound.
+  window.addEventListener('keydown', (e) => {
+    if (e.repeat) return;
+    if ((e.key === 'Enter' || e.key === ' ') && gameState === 'title') {
+      e.preventDefault(); Sound.unlock(); startGame();
+    } else if (e.key === 'm' || e.key === 'M') {
+      toggleSound();
+    }
+  });
+
+  window.addEventListener('resize', queueResize);
+  window.addEventListener('orientationchange', queueResize);
+  if (window.visualViewport) window.visualViewport.addEventListener('resize', queueResize);
+
+  // =====================================================================
+  //  MAIN LOOP
+  // =====================================================================
+  let lastTime = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.033, Math.max(0, (now - lastTime) / 1000));
+    lastTime = now;
+    update(dt);
+
+    // Full-screen background first.
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    if (bgCanvas) ctx.drawImage(bgCanvas, 0, 0, W, H);
+
+    // Twinkling stars in the open sky.
+    for (const st of twinkles) {
+      const a = 0.25 + 0.6 * (0.5 + 0.5 * Math.sin(elapsed * st.speed + st.phase));
+      ctx.save(); ctx.globalAlpha = a; ctx.strokeStyle = '#fff6c8'; ctx.fillStyle = '#fff6c8'; ctx.lineWidth = 1.6; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(st.x - st.r, st.y); ctx.lineTo(st.x + st.r, st.y); ctx.moveTo(st.x, st.y - st.r); ctx.lineTo(st.x, st.y + st.r); ctx.stroke();
+      ctx.beginPath(); ctx.arc(st.x, st.y, 1.5, 0, TAU); ctx.fill();
+      ctx.restore();
+    }
+
+    if (gameState === 'title') drawTitle(now);
+    else drawGame(now);
+
+    requestAnimationFrame(frame);
+  }
+
+  // A tiny read-only hook so automated checks can see the game state.
+  // It cannot change anything and is not needed to play.
+  window.__beebe = {
+    snapshot() {
+      return {
+        state: gameState, width: W, height: H, scale: S,
+        popCount, combo, comboTimer, soundOn, audio: Sound.info(), snakeSegs: mode === 'snake' ? snakeSegments() : null,
+        level, levelGoal: levelGoal(level), levelProgress, tier: levelTier(level),
+        themeIndex: gameState === 'title' ? 0 : worldForLevel(level),
+        world: THEMES[gameState === 'title' ? 0 : worldForLevel(level)].name,
+        turboTimer, turboSpawnIn, starsCollected,
+        powerup: powerup ? { x: powerup.x, y: powerup.y, r: powerup.r, anim: powerup.anim } : null,
+        banner: banner ? { kind: banner.kind, title: banner.title, sub: banner.sub, t: banner.t, dur: banner.dur } : null,
+        mode, modes: titleLayout ? titleLayout.modeButtons : null, trail: snakeTrail.length,
+        player: { x: player.x, y: player.y, vx: player.vx, vy: player.vy, facing: player.facing, idleTime: player.idleTime, idleBlend: player.idleBlend },
+        pointer: { x: pointer.x, y: pointer.y, active: pointer.active, down: pointer.down, ringAlpha: pointer.ringAlpha },
+        pumpkins: pumpkins.map(p => ({ x: p.x, y: p.y, r: p.r, anim: p.anim })),
+        bounds: playerBounds(), playTop, horizon, button: titleLayout ? titleLayout.button : null,
+        particles: particles.length, rings: rings.length,
+      };
+    },
+  };
+
+  // ---------- Go! ----------
+  resize();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
