@@ -40,11 +40,9 @@ Ollie's skeleton snake comes out to play in a friendly graveyard, either as a mo
 
 ## How to open it
 
-**Share link (short, best for sending to family):** https://livewiredepot.github.io/beebe-boys-game/
+**Share link:** https://livewiredepot.github.io/beebe-boys-game/
 
-**Backup link:** https://beebe-boys-game-1iqcdn.freebuff.site
-
-Open either link on a laptop, phone or tablet. The game needs no sign-in.
+Open the link on a laptop, phone or tablet. The game needs no sign-in.
 
 **Offline file:**
 
@@ -61,9 +59,9 @@ To put it on a tablet, copy or email `index.html` to the tablet, save it, then o
 1. Edit `index.html` only. That is the one game file.
 2. Run `bash site/sync.sh`. It copies `index.html` to `site/public/index.html` and checks that both files match. `site/public/index.html` is read-only, so edits there fail on purpose.
 3. Ask Freebuff to commit `index.html` and `README.md` to the public GitHub repo (`LiveWireDepot/beebe-boys-game`, branch `main`). GitHub Pages serves the share link from `index.html` there.
-4. Ask Freebuff to redeploy the game. Freebuff deploys `deploy.json` to the preview site and the production site (the backup link).
+4. Ask Freebuff to redeploy the game. Freebuff deploys `deploy.json` to the preview site and the production site.
 5. Run `bash site/sync.sh --check`. It must print `OK`. If it prints `DRIFT`, run step 2 again.
-6. Open https://livewiredepot.github.io/beebe-boys-game/ and check the change.
+6. Open https://livewiredepot.github.io/beebe-boys-game/ and check the change. GitHub Pages can take a few minutes to show a change.
 
 ## Good to know
 
